@@ -67,6 +67,13 @@ COLLECTOR=203.0.113.10:4739
 EXPORTER_OPTS=--protocol netflow9 --profile nat-source --counter-width 4
 ```
 
+For several collectors, use a comma-separated list — systemd substitutes
+`${COLLECTOR}` as a single word, so this reaches the exporter as one value:
+
+```sh
+COLLECTOR=203.0.113.10:4739,198.51.100.7:4739
+```
+
 ### The service
 
 The unit runs the daemon in the foreground under `Type=simple` and lets journald
@@ -238,6 +245,12 @@ sudo ./target/release/natstream \
   --send-buf 8388608 \
   --domain-id 100
 
+# The same records to two collectors, as a repeated flag or a comma-separated list
+sudo ./target/release/natstream \
+  --collector 203.0.113.10:4739 \
+  --collector 198.51.100.7:4739
+sudo ./target/release/natstream --collector 203.0.113.10:4739,198.51.100.7:4739
+
 # NetFlow v9 to a collector that only decodes the base field registry
 sudo ./target/release/natstream \
   --collector 203.0.113.10:2055 \
@@ -255,7 +268,9 @@ stderr, rather than the built-in supervisor.
 
 ## Command-line options
 
-- `-c`, `--collector <ip:port>` (required): flow collector endpoint.
+- `-c`, `--collector <ip:port>` (required): flow collector endpoint. Repeat
+  the flag, or separate endpoints with commas, to export the same records to
+  several collectors. IPv4 and IPv6 endpoints can be mixed.
 - `--protocol <ipfix|netflow9>`: export protocol (default: `ipfix`).
 - `--profile <full|nat-source|flow-only>`: which field set to export (default: `full`).
 - `--counter-width <4|8>`: byte and packet counter width (default: `8`).
@@ -377,19 +392,30 @@ translation silently stops being exported. Do not solve the duplication the othe
 way round by keeping only the post-NAT pair — fields 3–6 are the base five-tuple
 that every collector decodes without any NAT support at all.
 
-**Can one instance feed two collectors?** No. One process speaks one protocol to
-one collector; run a second instance for the second collector. Each instance is an
-independent netlink multicast subscriber, so the kernel copies every conntrack
-event once per instance.
+**Can one instance feed two collectors?** Yes — pass `--collector` more than
+once, or one comma-separated list, and every message goes to all of them. The
+records are encoded once and only the `send()` repeats, so a second collector
+costs one more syscall per message, not a second copy of the work. Each
+collector gets its own socket, so a mixed list of IPv4 and IPv6 endpoints is
+fine and an address that is unreachable at startup fails startup rather than
+being discovered later in the logs. What one instance cannot do is speak two
+*protocols*: the protocol, profile and counter width are fixed for the whole
+process, so IPFIX to one collector and NetFlow v9 to another still means two
+instances — and then each is an independent netlink multicast subscriber, so
+the kernel copies every conntrack event once per instance.
 
 ## Notes
 
 - Uses only a small set of dependencies and manual encoding/parsing for hot-path efficiency.
 - Messages are capped to an MTU-safe size of 1472 bytes. NetFlow v9 FlowSets are
   padded to a 4-byte boundary as RFC 3954 asks.
-- One process speaks one protocol to one collector. Two collectors means two
-  instances, and each is a separate netlink multicast subscriber, so the kernel
-  copies every conntrack event once per instance.
+- One process speaks one protocol, profile and counter width, to as many
+  collectors as `--collector` names. Exporting in two different protocols means
+  two instances, and each is a separate netlink multicast subscriber, so the
+  kernel copies every conntrack event once per instance.
+- A send failure is counted per collector, and the periodic stats line names the
+  collectors that failed, since one unreachable destination does not stop the
+  others.
 - Every 10 seconds, any netlink drops, UDP send failures, truncated datagrams and
   messages from a non-kernel sender are logged.
 - The daemon runs as root throughout; it does not yet drop privileges after

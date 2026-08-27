@@ -1,7 +1,7 @@
 use std::ffi::CString;
 use std::fs;
 use std::io;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -57,9 +57,10 @@ const CONNTRACK_EVENTS_SYSCTL: &str = "/proc/sys/net/netfilter/nf_conntrack_even
     about = "Conntrack NAT event IPFIX / NetFlow v9 exporter"
 )]
 struct Args {
-    /// Flow collector address (ip:port)
-    #[arg(short, long)]
-    collector: SocketAddr,
+    /// Flow collector address (ip:port); repeat, or separate with commas, to
+    /// export the same records to several collectors
+    #[arg(short, long, required = true, value_delimiter = ',')]
+    collector: Vec<SocketAddr>,
 
     /// Netlink receive buffer size in bytes
     #[arg(long, default_value_t = DEFAULT_RECV_BUF_SIZE)]
@@ -144,7 +145,10 @@ fn run_worker(args: &Args) -> Result<()> {
     )
     .context("Invalid export configuration")?;
 
-    info!("Starting natstream worker, collector={}", args.collector);
+    info!(
+        "Starting natstream worker, collectors={}",
+        join_addresses(&args.collector)
+    );
     info!(
         "Exporting {:?}, profile={:?}, counters={}B, record={}B, template id={}, \
          up to {} records per message",
@@ -163,14 +167,8 @@ fn run_worker(args: &Args) -> Result<()> {
     let signals = SignalFd::new(&[libc::SIGTERM, libc::SIGINT])
         .context("Failed to set up signal handling")?;
 
-    // Create UDP socket for flow export
-    let udp_socket = UdpSocket::bind("0.0.0.0:0").context("Failed to bind UDP socket")?;
-    udp_socket
-        .connect(args.collector)
-        .context("Failed to connect UDP socket to collector")?;
-
-    // Set UDP send buffer
-    set_send_buf(&udp_socket, args.send_buf);
+    // One socket per collector; every message goes to all of them.
+    let mut collectors = open_collectors(&args.collector, args.send_buf)?;
 
     // Create netlink socket
     let nl_socket = NetlinkSocket::open(args.recv_buf).context("Failed to open netlink socket")?;
@@ -185,8 +183,6 @@ fn run_worker(args: &Args) -> Result<()> {
 
     let mut last_stats_time = Instant::now();
     let mut prev_nl_drops: u64 = nl_socket.get_drops();
-    let mut send_errors: u64 = 0;
-    let mut prev_send_errors: u64 = 0;
     let mut truncated_msgs: u64 = 0;
     let mut prev_truncated_msgs: u64 = 0;
     let mut foreign_msgs: u64 = 0;
@@ -215,7 +211,11 @@ fn run_worker(args: &Args) -> Result<()> {
             // SO_MEMINFO is unavailable, so it is not monotonic in practice.
             let nl_drops = nl_socket.get_drops();
             let new_nl_drops = nl_drops.saturating_sub(prev_nl_drops);
-            let new_send_errors = send_errors.saturating_sub(prev_send_errors);
+            let send_errors: u64 = collectors.iter().map(|c| c.send_errors).sum();
+            let new_send_errors: u64 = collectors
+                .iter()
+                .map(|c| c.send_errors.saturating_sub(c.prev_send_errors))
+                .sum();
             let new_truncated = truncated_msgs.saturating_sub(prev_truncated_msgs);
             let new_foreign = foreign_msgs.saturating_sub(prev_foreign_msgs);
             let saturated = encoder.saturated_counters();
@@ -231,8 +231,18 @@ fn run_worker(args: &Args) -> Result<()> {
                      (total: nl_recv={nl_drops} udp_send={send_errors} truncated={truncated_msgs} foreign={foreign_msgs} clamped_counters={saturated})",
                 );
             }
+            // With several collectors the total says nothing about which one
+            // is unreachable, so name the ones that failed.
+            if new_send_errors > 0 && collectors.len() > 1 {
+                warn!(
+                    "udp_send failures by collector: {}",
+                    failure_breakdown(&collectors)
+                );
+            }
             prev_nl_drops = nl_drops;
-            prev_send_errors = send_errors;
+            for collector in &mut collectors {
+                collector.prev_send_errors = collector.send_errors;
+            }
             prev_truncated_msgs = truncated_msgs;
             prev_foreign_msgs = foreign_msgs;
             prev_saturated = saturated;
@@ -246,8 +256,7 @@ fn run_worker(args: &Args) -> Result<()> {
             encoder.begin_message(true);
             flush_message(
                 &mut encoder,
-                &udp_socket,
-                &mut send_errors,
+                &mut collectors,
                 &mut include_template,
                 &mut last_template_time,
                 "template",
@@ -292,8 +301,7 @@ fn run_worker(args: &Args) -> Result<()> {
             if message_active {
                 flush_message(
                     &mut encoder,
-                    &udp_socket,
-                    &mut send_errors,
+                    &mut collectors,
                     &mut include_template,
                     &mut last_template_time,
                     "flush",
@@ -357,8 +365,7 @@ fn run_worker(args: &Args) -> Result<()> {
                         // Message full — finalize and send, then start a new one
                         flush_message(
                             &mut encoder,
-                            &udp_socket,
-                            &mut send_errors,
+                            &mut collectors,
                             &mut include_template,
                             &mut last_template_time,
                             "full",
@@ -383,8 +390,7 @@ fn run_worker(args: &Args) -> Result<()> {
     if message_active {
         flush_message(
             &mut encoder,
-            &udp_socket,
-            &mut send_errors,
+            &mut collectors,
             &mut include_template,
             &mut last_template_time,
             "shutdown",
@@ -395,6 +401,87 @@ fn run_worker(args: &Args) -> Result<()> {
     Ok(())
 }
 
+/// One export destination: where it is, the socket that reaches it, and the
+/// send failures seen on it.
+///
+/// A socket per collector rather than one shared socket: `connect()` reports an
+/// unreachable collector at startup rather than on every send, keeps the ICMP
+/// errors it surfaces attributable to a single destination, and lets a list
+/// mixing IPv4 and IPv6 collectors get a socket of the right family for each.
+struct Collector {
+    addr: SocketAddr,
+    socket: UdpSocket,
+    /// Sends to this collector that failed since the process started.
+    send_errors: u64,
+    /// The value of `send_errors` at the last stats report, for the delta.
+    prev_send_errors: u64,
+}
+
+impl Collector {
+    fn open(addr: SocketAddr, send_buf: usize) -> Result<Self> {
+        let socket = UdpSocket::bind(bind_address(addr))
+            .with_context(|| format!("Failed to bind UDP socket for collector {addr}"))?;
+        socket
+            .connect(addr)
+            .with_context(|| format!("Failed to connect UDP socket to collector {addr}"))?;
+        set_send_buf(&socket, send_buf);
+        Ok(Self {
+            addr,
+            socket,
+            send_errors: 0,
+            prev_send_errors: 0,
+        })
+    }
+}
+
+/// The socket must be of the collector's own family: an IPv4 socket cannot
+/// `connect()` to an IPv6 collector, nor the other way round.
+fn bind_address(collector: SocketAddr) -> SocketAddr {
+    if collector.is_ipv6() {
+        SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))
+    } else {
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
+    }
+}
+
+/// Open a socket per collector, skipping any address already in the list: the
+/// same datagram sent twice to one collector is duplicated flow data, not
+/// redundancy.
+///
+/// Any collector that cannot be reached at all fails startup, rather than
+/// leaving an operator to discover from the logs that one of the destinations
+/// they configured never received anything.
+fn open_collectors(addrs: &[SocketAddr], send_buf: usize) -> Result<Vec<Collector>> {
+    let mut collectors: Vec<Collector> = Vec::with_capacity(addrs.len());
+    for &addr in addrs {
+        if collectors.iter().any(|existing| existing.addr == addr) {
+            warn!("Collector {addr} given more than once; exporting to it once");
+            continue;
+        }
+        collectors.push(Collector::open(addr, send_buf)?);
+    }
+    Ok(collectors)
+}
+
+fn join_addresses(addrs: &[SocketAddr]) -> String {
+    addrs
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The collectors that failed since the last report, and how often, for the
+/// stats line.
+fn failure_breakdown(collectors: &[Collector]) -> String {
+    collectors
+        .iter()
+        .filter(|c| c.send_errors > c.prev_send_errors)
+        .map(|c| format!("{}={}", c.addr, c.send_errors - c.prev_send_errors))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Send the buffered message, if it holds anything worth sending.
 ///
 /// A message carrying the template settles the retransmit schedule whether or
@@ -402,8 +489,7 @@ fn run_worker(args: &Args) -> Result<()> {
 /// interval will carry the template again anyway.
 fn flush_message(
     encoder: &mut Encoder,
-    udp_socket: &UdpSocket,
-    send_errors: &mut u64,
+    collectors: &mut [Collector],
     include_template: &mut bool,
     last_template_time: &mut Instant,
     reason: &str,
@@ -417,12 +503,18 @@ fn flush_message(
         *last_template_time = Instant::now();
     }
 
+    // The message is encoded once; only the send() repeats per collector.
     let (data, count) = encoder.finalize();
-    match udp_socket.send(data) {
-        Ok(_) => debug!("Sent message with {count} records ({reason})"),
-        Err(e) => {
-            *send_errors += 1;
-            warn!("sendto() failed: {e}");
+    for collector in collectors {
+        match collector.socket.send(data) {
+            Ok(_) => debug!(
+                "Sent message with {count} records to {} ({reason})",
+                collector.addr
+            ),
+            Err(e) => {
+                collector.send_errors += 1;
+                warn!("sendto() to {} failed: {e}", collector.addr);
+            }
         }
     }
 }
@@ -916,7 +1008,7 @@ mod tests {
 
         assert_eq!(
             args.collector,
-            "203.0.113.10:4739".parse::<SocketAddr>().unwrap()
+            vec!["203.0.113.10:4739".parse::<SocketAddr>().unwrap()]
         );
         assert_eq!(args.protocol, Protocol::Ipfix);
         assert_eq!(args.profile, Profile::Full);
@@ -955,8 +1047,123 @@ mod tests {
         // An IPv6 collector is a valid endpoint even though the exported flows
         // are IPv4.
         let args = parse(&["-c", "[2001:db8::1]:4739"]);
-        assert_eq!(args.collector.port(), 4739);
-        assert!(args.collector.is_ipv6());
+        assert_eq!(args.collector[0].port(), 4739);
+        assert!(args.collector[0].is_ipv6());
+    }
+
+    /// Both spellings of a multi-collector export, since the README offers
+    /// each: a repeated flag, and one comma-separated value.
+    #[test]
+    fn several_collectors_are_accepted_repeated_or_comma_separated() {
+        let expected: Vec<SocketAddr> = vec![
+            "203.0.113.10:4739".parse().unwrap(),
+            "198.51.100.7:2055".parse().unwrap(),
+        ];
+
+        let repeated = parse(&["-c", "203.0.113.10:4739", "-c", "198.51.100.7:2055"]);
+        assert_eq!(repeated.collector, expected);
+
+        let comma_separated = parse(&["-c", "203.0.113.10:4739,198.51.100.7:2055"]);
+        assert_eq!(comma_separated.collector, expected);
+
+        // The delimiter must not split an IPv6 address, which has no commas
+        // but plenty of colons.
+        let mixed = parse(&["-c", "[2001:db8::1]:4739,198.51.100.7:2055"]);
+        assert_eq!(mixed.collector.len(), 2);
+        assert!(mixed.collector[0].is_ipv6());
+    }
+
+    /// A collector reached over IPv6 needs an IPv6 socket; connecting an
+    /// `AF_INET` socket to it fails outright.
+    #[test]
+    fn the_socket_family_follows_the_collector() {
+        let v4: SocketAddr = "203.0.113.10:4739".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::1]:4739".parse().unwrap();
+
+        assert!(bind_address(v4).is_ipv4());
+        assert!(bind_address(v6).is_ipv6());
+        assert_eq!(bind_address(v4).port(), 0);
+        assert_eq!(bind_address(v6).port(), 0);
+    }
+
+    /// Exporting to the same collector twice would show up there as every flow
+    /// counted twice, which is worse than the typo that caused it.
+    #[test]
+    fn a_collector_named_twice_is_exported_to_once() {
+        let first: SocketAddr = "127.0.0.1:4739".parse().unwrap();
+        let second: SocketAddr = "127.0.0.1:2055".parse().unwrap();
+
+        let collectors =
+            open_collectors(&[first, second, first], DEFAULT_SEND_BUF_SIZE).expect("loopback");
+
+        assert_eq!(
+            collectors.iter().map(|c| c.addr).collect::<Vec<_>>(),
+            vec![first, second]
+        );
+    }
+
+    /// The point of the whole feature: two collectors, one encode, and the
+    /// same bytes at both ends.
+    #[test]
+    fn every_collector_receives_the_same_message() {
+        // Bind the receiving ends first, so the ports are real and free.
+        let first = UdpSocket::bind("127.0.0.1:0").expect("loopback");
+        let second = UdpSocket::bind("127.0.0.1:0").expect("loopback");
+        for socket in [&first, &second] {
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+        }
+        let addrs = vec![first.local_addr().unwrap(), second.local_addr().unwrap()];
+
+        let mut collectors = open_collectors(&addrs, DEFAULT_SEND_BUF_SIZE).expect("loopback");
+        let template = Template::resolve(
+            Protocol::Ipfix,
+            Profile::Full,
+            CounterWidth::from_bytes(8).unwrap(),
+            export::elements::DEFAULT_TEMPLATE_ID,
+        )
+        .unwrap();
+        let mut encoder = Encoder::new(0, template);
+        encoder.begin_message(true);
+
+        let mut include_template = true;
+        let mut last_template_time = Instant::now();
+        flush_message(
+            &mut encoder,
+            &mut collectors,
+            &mut include_template,
+            &mut last_template_time,
+            "test",
+        );
+
+        let mut at_first = [0u8; 2048];
+        let mut at_second = [0u8; 2048];
+        let first_len = first
+            .recv(&mut at_first)
+            .expect("nothing at the first collector");
+        let second_len = second
+            .recv(&mut at_second)
+            .expect("nothing at the second collector");
+
+        assert_eq!(at_first[..first_len], at_second[..second_len]);
+        assert!(first_len > 0);
+        assert!(collectors.iter().all(|c| c.send_errors == 0));
+    }
+
+    /// The per-collector counters exist so the stats line can say which
+    /// destination stopped answering; the total alone cannot.
+    #[test]
+    fn the_failure_breakdown_names_only_the_collectors_that_failed() {
+        let addrs: Vec<SocketAddr> = vec![
+            "127.0.0.1:4739".parse().unwrap(),
+            "127.0.0.1:2055".parse().unwrap(),
+        ];
+        let mut collectors = open_collectors(&addrs, DEFAULT_SEND_BUF_SIZE).expect("loopback");
+        collectors[0].send_errors = 7;
+        collectors[0].prev_send_errors = 4;
+
+        assert_eq!(failure_breakdown(&collectors), "127.0.0.1:4739=3");
     }
 
     /// The value names the README tells operators to put in `EXPORTER_OPTS`.

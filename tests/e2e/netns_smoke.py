@@ -11,6 +11,7 @@ The flow it builds, and everything it asserts about the export, live in
 """
 
 import argparse
+import contextlib
 import os
 import subprocess
 import sys
@@ -30,6 +31,27 @@ from natflow import (  # noqa: E402
     setup_nat,
     verify_export,
 )
+
+
+# The second destination for --fanout. Any free port will do; this one is next
+# to the first so a packet capture reads in one glance.
+MIRROR_PORT = COLLECTOR_PORT + 1
+
+
+def verify_fanout(primary, mirror, log_text):
+    """The second collector must receive the whole export, not a share of it."""
+    mirror.collect_until(lambda c: len(c.records) >= len(primary.records), 10)
+
+    expected = [describe(record) for record in primary.records]
+    received = [describe(record) for record in mirror.records]
+    check(received == expected,
+          "the second collector received a different export:\n"
+          + "\n".join(f"  first:  {line}" for line in expected) + "\n"
+          + "\n".join(f"  second: {line}" for line in received)
+          + f"\n--- exporter ---\n{log_text}")
+    check(mirror.templates,
+          "the second collector never received a template, so it could not "
+          f"have decoded anything\n--- exporter ---\n{log_text}")
 
 
 class Exporter:
@@ -97,6 +119,9 @@ def main():
     parser.add_argument("--counter-width", default="8", choices=["4", "8"])
     parser.add_argument("--timeout", type=float, default=30,
                         help="seconds to wait for the expected records")
+    parser.add_argument("--fanout", action="store_true",
+                        help="export to a second collector as well, and check "
+                             "both received the same records")
     args = parser.parse_args()
 
     setup_nat()
@@ -108,9 +133,16 @@ def main():
         "--template-interval", str(TEMPLATE_INTERVAL),
     ]
 
-    with Collector(COLLECTOR_HOST, COLLECTOR_PORT) as collector, \
-            Exporter(args.exporter, f"{COLLECTOR_HOST}:{COLLECTOR_PORT}",
-                     extra) as exporter:
+    with contextlib.ExitStack() as stack:
+        collector = stack.enter_context(Collector(COLLECTOR_HOST, COLLECTOR_PORT))
+        target = f"{COLLECTOR_HOST}:{COLLECTOR_PORT}"
+
+        mirror = None
+        if args.fanout:
+            mirror = stack.enter_context(Collector(COLLECTOR_HOST, MIRROR_PORT))
+            target += f",{COLLECTOR_HOST}:{MIRROR_PORT}"
+
+        exporter = stack.enter_context(Exporter(args.exporter, target, extra))
 
         if not exporter.wait_for_log("Listening for conntrack NAT events", 15):
             raise Failure(
@@ -127,9 +159,14 @@ def main():
                       args.profile, args.counter_width,
                       extra_context=f"\n--- exporter ---\n{exporter.log_text}")
 
+        if mirror is not None:
+            verify_fanout(collector, mirror, exporter.log_text)
+
         print(f"ok: {args.protocol}/{args.profile}/{args.counter_width}B — "
               f"{len(collector.records)} record(s) over "
-              f"{len(collector.messages)} message(s)", flush=True)
+              f"{len(collector.messages)} message(s)"
+              + (f", mirrored to {len(mirror.records)} record(s) at "
+                 f"{mirror.address}" if mirror is not None else ""), flush=True)
         for record in collector.records:
             print(f"  {describe(record)}", flush=True)
 

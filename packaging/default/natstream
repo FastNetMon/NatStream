@@ -4,7 +4,13 @@
 # sensible default for where your flow records should go.
 
 # Flow collector endpoint, as ip:port. Conventional ports are 4739 for IPFIX
-# and 2055 for NetFlow v9. IPv4 only.
+# and 2055 for NetFlow v9. Either family; an IPv6 endpoint goes in brackets,
+# as [2001:db8::1]:4739.
+#
+# For several collectors, separate them with commas and no spaces -- the same
+# records then go to all of them:
+#
+#   COLLECTOR=203.0.113.10:4739,198.51.100.7:4739
 COLLECTOR=
 
 # Any additional flags, passed through verbatim. Whitespace separated.
