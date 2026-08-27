@@ -51,7 +51,7 @@ pub const MIN_TEMPLATE_ID: u16 = 256;
 pub const DEFAULT_TEMPLATE_ID: u16 = 256;
 
 /// Template retransmit interval (seconds)
-pub const DEFAULT_TEMPLATE_INTERVAL_SECS: u64 = 30;
+pub const DEFAULT_TEMPLATE_INTERVAL_SECS: u64 = 5;
 
 /// Reverse Information Elements (RFC 5103): the forward-direction IE carried
 /// with the enterprise bit set and the IANA reverse-PEN, which is how a

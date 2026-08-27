@@ -21,7 +21,7 @@ COLLECTOR=
 #   --counter-width 4|8              counter width in bytes (default: 8)
 #   --domain-id <n>                  observation domain / source ID
 #   --template-id <n>                template ID to advertise (default: 256)
-#   --template-interval <secs>       template retransmit period (default: 30)
+#   --template-interval <secs>       template retransmit period (default: 5)
 #   --no-sysctl                      do not touch the nf_conntrack sysctls
 #   -v                               debug logging
 #

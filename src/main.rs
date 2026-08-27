@@ -1014,7 +1014,7 @@ mod tests {
         assert_eq!(args.profile, Profile::Full);
         assert_eq!(args.counter_width, 8);
         assert_eq!(args.template_id, 256);
-        assert_eq!(args.template_interval, 30);
+        assert_eq!(args.template_interval, 5);
         assert_eq!(args.domain_id, 0);
         assert_eq!(args.recv_buf, DEFAULT_RECV_BUF_SIZE);
         assert_eq!(args.send_buf, DEFAULT_SEND_BUF_SIZE);
