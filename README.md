@@ -363,6 +363,20 @@ collector that handles the `full` profile, or export NetFlow v9, where the reply
 direction is carried as plain `OUT_BYTES`/`OUT_PKTS`. See
 [Protocol and profiles](#protocol-and-profiles).
 
+**The post-NAT destination is identical to the destination — can I drop it?** On
+a box that only does source NAT, yes: that is what `--profile nat-source` is for.
+It drops fields 9 and 10 and leaves the rest, 52 B per record instead of 58. Those
+two fields come from the conntrack reply tuple's *source*, and nothing rewrites the
+destination under plain SNAT or masquerade, so they repeat fields 4 and 6 exactly.
+They stop repeating as soon as anything translates the destination — a `DNAT` port
+forward, a `REDIRECT` to a transparent proxy, hairpin NAT, a load-balancing rule —
+and then they are the only place the collector learns which backend the flow
+reached. Check with `nft list ruleset | grep -Ei 'dnat|redirect'` before deciding,
+and note that the template is fixed at startup: add a port forward later and the
+translation silently stops being exported. Do not solve the duplication the other
+way round by keeping only the post-NAT pair — fields 3–6 are the base five-tuple
+that every collector decodes without any NAT support at all.
+
 **Can one instance feed two collectors?** No. One process speaks one protocol to
 one collector; run a second instance for the second collector. Each instance is an
 independent netlink multicast subscriber, so the kernel copies every conntrack
