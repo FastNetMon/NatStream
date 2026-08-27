@@ -101,6 +101,14 @@ warns. Use `--no-sysctl` to leave both alone on hosts where they are already
 configured or `/proc/sys` is read-only. Note that these settings are
 net-namespace-wide and are not restored on exit.
 
+Enabling `nf_conntrack_acct` does not fix up the entries that already exist. The
+accounting counters live in an extension area that is attached when a conntrack
+entry is created, so every flow already tracked when the sysctl was flipped stays
+without one and reports zero for the rest of its life. New entries get counters
+immediately, so the effect fades as the table churns; a long-lived session can
+keep exporting zeros for hours. `conntrack -F` clears it at once, at the cost of
+breaking every established NAT session on the box.
+
 ## Build
 
 ```bash
@@ -325,6 +333,40 @@ direction as modified by a middlebox, which is a different quantity.
 
 Counters come from the conntrack accounting counters, so they are zero on CREATE
 events and hold the flow's totals on DELETE.
+
+## FAQ
+
+**All my counters are zero.** Conntrack accounting is off. The exporter tries to
+set `nf_conntrack_acct=1` at startup but only warns if it cannot — look for
+`conntrack accounting unavailable, counters will be zero` in the log. The usual
+causes are `--no-sysctl` in `EXPORTER_OPTS`, `ProtectKernelTunables=yes` in a unit
+override, or a read-only `/proc/sys`. If accounting was enabled only recently, see
+the note in [Requirements](#requirements): entries created before that never get
+counters.
+
+**Half my flows are zero and the other half are not.** That is expected. The
+exporter subscribes to both the conntrack CREATE and DELETE event groups. A CREATE
+record is emitted the instant the entry appears, when nothing has been counted yet,
+so its counters are zero by definition; the flow's totals arrive on the matching
+DELETE record.
+
+**No flows at all.** The exporter refuses to start when it cannot enable
+`nf_conntrack_events`, so a running daemon has event delivery. Check that
+`nf_conntrack` is actually tracking (`conntrack -E` should print events), that the
+collector address in `COLLECTOR=` is reachable over UDP, and the periodic log line
+for send failures and netlink drops.
+
+**My collector shows the forward counters but not the reply ones.** Under IPFIX
+the reply direction is an RFC 5103 reverse Information Element with PEN 29305, and
+collectors that ignore enterprise-specific field specifiers drop it. Either use a
+collector that handles the `full` profile, or export NetFlow v9, where the reply
+direction is carried as plain `OUT_BYTES`/`OUT_PKTS`. See
+[Protocol and profiles](#protocol-and-profiles).
+
+**Can one instance feed two collectors?** No. One process speaks one protocol to
+one collector; run a second instance for the second collector. Each instance is an
+independent netlink multicast subscriber, so the kernel copies every conntrack
+event once per instance.
 
 ## Notes
 
