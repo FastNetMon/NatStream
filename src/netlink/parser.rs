@@ -8,10 +8,11 @@ use crate::event::{ConntrackEvent, NatEventType};
 use super::constants::NFPROTO_IPV6;
 use super::constants::{
     CTA_COUNTERS_BYTES, CTA_COUNTERS_ORIG, CTA_COUNTERS_PACKETS, CTA_COUNTERS_REPLY, CTA_IP_V4_DST,
-    CTA_IP_V4_SRC, CTA_PROTO_DST_PORT, CTA_PROTO_NUM, CTA_PROTO_SRC_PORT, CTA_STATUS, CTA_TUPLE_IP,
-    CTA_TUPLE_ORIG, CTA_TUPLE_PROTO, CTA_TUPLE_REPLY, IPCTNL_MSG_CT_DELETE, IPCTNL_MSG_CT_NEW,
-    IPS_NAT_MASK, NFGENMSG_LEN, NFNL_SUBSYS_CTNETLINK, NFPROTO_IPV4, NLA_ALIGNTO, NLA_HDRLEN,
-    NLA_TYPE_MASK, NLMSG_HDRLEN, NLMSG_MIN_TYPE,
+    CTA_IP_V4_SRC, CTA_PROTO_DST_PORT, CTA_PROTO_NUM, CTA_PROTO_SRC_PORT, CTA_STATUS,
+    CTA_TIMESTAMP, CTA_TIMESTAMP_START, CTA_TIMESTAMP_STOP, CTA_TUPLE_IP, CTA_TUPLE_ORIG,
+    CTA_TUPLE_PROTO, CTA_TUPLE_REPLY, IPCTNL_MSG_CT_DELETE, IPCTNL_MSG_CT_NEW, IPS_NAT_MASK,
+    NFGENMSG_LEN, NFNL_SUBSYS_CTNETLINK, NFPROTO_IPV4, NLA_ALIGNTO, NLA_HDRLEN, NLA_TYPE_MASK,
+    NLMSG_HDRLEN, NLMSG_MIN_TYPE,
 };
 
 /// Parse all conntrack messages from a netlink recv buffer.
@@ -89,6 +90,8 @@ fn parse_nla_tree(nat_event: NatEventType, data: &[u8]) -> Option<ConntrackEvent
     let mut orig_packets: u64 = 0;
     let mut reply_bytes: u64 = 0;
     let mut reply_packets: u64 = 0;
+    let mut flow_start_ns: Option<u64> = None;
+    let mut flow_end_ns: Option<u64> = None;
     let mut has_status = false;
 
     let mut offset = 0;
@@ -143,6 +146,9 @@ fn parse_nla_tree(nat_event: NatEventType, data: &[u8]) -> Option<ConntrackEvent
             CTA_COUNTERS_REPLY => {
                 parse_counters(payload, &mut reply_bytes, &mut reply_packets);
             }
+            CTA_TIMESTAMP => {
+                parse_timestamp(payload, &mut flow_start_ns, &mut flow_end_ns);
+            }
             _ => {}
         }
 
@@ -170,6 +176,8 @@ fn parse_nla_tree(nat_event: NatEventType, data: &[u8]) -> Option<ConntrackEvent
         orig_packets,
         reply_bytes,
         reply_packets,
+        flow_start_ns,
+        flow_end_ns,
     })
 }
 
@@ -281,6 +289,37 @@ fn parse_counters(data: &[u8], bytes: &mut u64, packets: &mut u64) {
     }
 }
 
+/// Parse `CTA_TIMESTAMP` nested attributes.
+///
+/// A zero is how the kernel reports "not set" here rather than a real instant —
+/// `stop` is zero on every CREATE, since the flow has not ended — so it is
+/// dropped instead of being exported as 1970.
+fn parse_timestamp(data: &[u8], start_ns: &mut Option<u64>, stop_ns: &mut Option<u64>) {
+    let mut offset = 0;
+    while offset + NLA_HDRLEN <= data.len() {
+        let nla_len = read_u16(&data[offset..]) as usize;
+        let nla_type = read_u16(&data[offset + 2..]) & NLA_TYPE_MASK;
+
+        if nla_len < NLA_HDRLEN || offset + nla_len > data.len() {
+            break;
+        }
+
+        let payload = &data[offset + NLA_HDRLEN..offset + nla_len];
+
+        match nla_type {
+            CTA_TIMESTAMP_START if payload.len() >= 8 => {
+                *start_ns = Some(read_u64_be(payload)).filter(|ns| *ns != 0);
+            }
+            CTA_TIMESTAMP_STOP if payload.len() >= 8 => {
+                *stop_ns = Some(read_u64_be(payload)).filter(|ns| *ns != 0);
+            }
+            _ => {}
+        }
+
+        offset = nla_align(offset + nla_len);
+    }
+}
+
 // Helper functions for reading native-endian and network-byte-order integers
 
 #[inline]
@@ -323,7 +362,8 @@ mod tests {
     mod fixture {
         use super::{
             CTA_COUNTERS_BYTES, CTA_COUNTERS_PACKETS, CTA_IP_V4_DST, CTA_IP_V4_SRC,
-            CTA_PROTO_DST_PORT, CTA_PROTO_NUM, CTA_PROTO_SRC_PORT, CTA_TUPLE_IP, CTA_TUPLE_PROTO,
+            CTA_PROTO_DST_PORT, CTA_PROTO_NUM, CTA_PROTO_SRC_PORT, CTA_TIMESTAMP,
+            CTA_TIMESTAMP_START, CTA_TIMESTAMP_STOP, CTA_TUPLE_IP, CTA_TUPLE_PROTO,
             NFNL_SUBSYS_CTNETLINK, NLA_ALIGNTO, NLA_HDRLEN, NLMSG_HDRLEN,
         };
         include!(concat!(
@@ -331,7 +371,7 @@ mod tests {
             "/tests/support/netlink.rs"
         ));
     }
-    use fixture::{attr, counters, ct_event, message, nested, tuple};
+    use fixture::{attr, counters, ct_event, message, nested, timestamp, tuple};
 
     fn parse(buf: &[u8]) -> Vec<ConntrackEvent> {
         let mut events = Vec::new();
@@ -379,6 +419,60 @@ mod tests {
         assert_eq!(e.orig_bytes, 700);
         assert_eq!(e.reply_packets, 9);
         assert_eq!(e.reply_bytes, 900);
+    }
+
+    /// The timestamp extension is what makes a record's flow times real rather
+    /// than "whenever the exporter got round to it".
+    #[test]
+    #[rustfmt::skip] // the tuple pair reads as a table
+    fn flow_timestamps_come_from_the_kernel_when_the_extension_is_present() {
+        let buf = ct_event(
+            IPCTNL_MSG_CT_DELETE,
+            NFPROTO_IPV4,
+            &[
+                tuple(CTA_TUPLE_ORIG, [192, 168, 1, 10], [8, 8, 8, 8], 6, 1234, 53),
+                tuple(CTA_TUPLE_REPLY, [8, 8, 8, 8], [203, 0, 113, 5], 6, 53, 40000),
+                attr(CTA_STATUS, &IPS_SRC_NAT.to_be_bytes()),
+                timestamp(1_700_000_000_123_456_789, 1_700_000_030_987_654_321),
+            ],
+        );
+
+        let events = parse(&buf);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].flow_start_ns, Some(1_700_000_000_123_456_789));
+        assert_eq!(events[0].flow_end_ns, Some(1_700_000_030_987_654_321));
+    }
+
+    /// `nf_conntrack_timestamp` is off by default, and then the kernel attaches
+    /// no extension at all. The event is still exported; only its times are
+    /// unknown.
+    #[test]
+    fn an_event_without_the_extension_reports_no_flow_times() {
+        let events = parse(&snat_event());
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].flow_start_ns, None);
+        assert_eq!(events[0].flow_end_ns, None);
+    }
+
+    /// A conntrack that has not been torn down carries a zero stop, which is
+    /// the kernel's "not set" and not an instant in 1970.
+    #[test]
+    #[rustfmt::skip] // the tuple pair reads as a table
+    fn a_zero_stop_is_reported_as_no_end_rather_than_the_epoch() {
+        let buf = ct_event(
+            IPCTNL_MSG_CT_NEW,
+            NFPROTO_IPV4,
+            &[
+                tuple(CTA_TUPLE_ORIG, [192, 168, 1, 10], [8, 8, 8, 8], 6, 1234, 53),
+                tuple(CTA_TUPLE_REPLY, [8, 8, 8, 8], [203, 0, 113, 5], 6, 53, 40000),
+                attr(CTA_STATUS, &IPS_SRC_NAT.to_be_bytes()),
+                timestamp(1_700_000_000_123_456_789, 0),
+            ],
+        );
+
+        let events = parse(&buf);
+        assert_eq!(events[0].flow_start_ns, Some(1_700_000_000_123_456_789));
+        assert_eq!(events[0].flow_end_ns, None, "a CREATE has not ended");
     }
 
     #[test]

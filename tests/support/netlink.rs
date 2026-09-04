@@ -53,6 +53,16 @@ pub(crate) fn counters(nla_type: u16, packets: u64, bytes: u64) -> Vec<u8> {
     )
 }
 
+pub(crate) fn timestamp(start_ns: u64, stop_ns: u64) -> Vec<u8> {
+    nested(
+        CTA_TIMESTAMP,
+        &[
+            attr(CTA_TIMESTAMP_START, &start_ns.to_be_bytes()),
+            attr(CTA_TIMESTAMP_STOP, &stop_ns.to_be_bytes()),
+        ],
+    )
+}
+
 pub(crate) fn message(nlmsg_type: u16, family: u8, attrs: &[Vec<u8>]) -> Vec<u8> {
     let mut body = vec![family, 0, 0, 0];
     body.extend_from_slice(&attrs.concat());

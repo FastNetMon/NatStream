@@ -21,12 +21,24 @@ pub const NETFLOW9_TEMPLATE_FLOWSET_ID: u16 = 0;
 /// padding bytes." (RFC 3954 section 5.3)
 pub const NETFLOW9_ALIGNMENT: usize = 4;
 
-/// The two field types where `NetFlow` v9 diverges from the IPFIX registry.
+/// The field types where `NetFlow` v9 diverges from the IPFIX registry.
 ///
 /// v9 has no enterprise mechanism, so RFC 5103 reverse elements cannot be
 /// expressed; it has dedicated types for a flow's reverse direction instead.
 pub const V9_OUT_BYTES: u16 = 23;
 pub const V9_OUT_PKTS: u16 = 24;
+
+/// v9's flow timestamps, "system uptime at which the first/last packet of this
+/// flow was switched" (RFC 3954 section 8) — milliseconds counted from the same
+/// zero as the header's sysUpTime, not from the epoch. IPFIX has no equivalent
+/// and carries absolute epoch milliseconds instead.
+pub const V9_LAST_SWITCHED: u16 = 21;
+pub const V9_FIRST_SWITCHED: u16 = 22;
+
+/// Width of a flow timestamp under each protocol: IPFIX's
+/// `dateTimeMilliseconds` is 64-bit, v9's uptime-relative count is 32-bit.
+pub const IPFIX_FLOW_TIME_LEN: u16 = 8;
+pub const NETFLOW9_FLOW_TIME_LEN: u16 = 4;
 
 // ---- Shared between protocols ----
 
@@ -69,6 +81,8 @@ pub const IE_SOURCE_TRANSPORT_PORT: u16 = 7; // 2 bytes
 pub const IE_SOURCE_IPV4_ADDRESS: u16 = 8; // 4 bytes
 pub const IE_DESTINATION_TRANSPORT_PORT: u16 = 11; // 2 bytes
 pub const IE_DESTINATION_IPV4_ADDRESS: u16 = 12; // 4 bytes
+pub const IE_FLOW_START_MILLISECONDS: u16 = 152; // 8 bytes
+pub const IE_FLOW_END_MILLISECONDS: u16 = 153; // 8 bytes
 pub const IE_POST_NAT_SOURCE_IPV4_ADDRESS: u16 = 225; // 4 bytes
 pub const IE_POST_NAT_DESTINATION_IPV4_ADDRESS: u16 = 226; // 4 bytes
 pub const IE_POST_NAPT_SOURCE_TRANSPORT_PORT: u16 = 227; // 2 bytes

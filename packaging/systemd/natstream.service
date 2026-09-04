@@ -44,10 +44,10 @@ SystemCallFilter=@system-service
 UMask=0077
 
 # ProtectKernelTunables is deliberately NOT set: it would remount /proc/sys
-# read-only, and the exporter writes nf_conntrack_events and nf_conntrack_acct
-# at startup. To lock that down too, set both sysctls declaratively (a file in
-# /etc/sysctl.d), add --no-sysctl to EXPORTER_OPTS, and then add
-# ProtectKernelTunables=yes here.
+# read-only, and the exporter writes nf_conntrack_events, nf_conntrack_acct and
+# nf_conntrack_timestamp at startup. To lock that down too, set all three
+# sysctls declaratively (a file in /etc/sysctl.d), add --no-sysctl to
+# EXPORTER_OPTS, and then add ProtectKernelTunables=yes here.
 
 [Install]
 WantedBy=multi-user.target

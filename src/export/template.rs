@@ -9,13 +9,15 @@ use anyhow::{Result, bail};
 
 use super::elements::{
     ENTERPRISE_NUMBER_LEN, FIELD_SPECIFIER_LEN, IE_DESTINATION_IPV4_ADDRESS,
-    IE_DESTINATION_TRANSPORT_PORT, IE_NAT_EVENT, IE_OCTET_DELTA_COUNT, IE_PACKET_DELTA_COUNT,
+    IE_DESTINATION_TRANSPORT_PORT, IE_FLOW_END_MILLISECONDS, IE_FLOW_START_MILLISECONDS,
+    IE_NAT_EVENT, IE_OCTET_DELTA_COUNT, IE_PACKET_DELTA_COUNT,
     IE_POST_NAPT_DESTINATION_TRANSPORT_PORT, IE_POST_NAPT_SOURCE_TRANSPORT_PORT,
     IE_POST_NAT_DESTINATION_IPV4_ADDRESS, IE_POST_NAT_SOURCE_IPV4_ADDRESS, IE_PROTOCOL_IDENTIFIER,
-    IE_SOURCE_IPV4_ADDRESS, IE_SOURCE_TRANSPORT_PORT, IPFIX_HEADER_LEN, IPFIX_TEMPLATE_SET_ID,
-    IPFIX_VERSION, MAX_MSG_SIZE, MIN_TEMPLATE_ID, NETFLOW9_ALIGNMENT, NETFLOW9_HEADER_LEN,
-    NETFLOW9_TEMPLATE_FLOWSET_ID, NETFLOW9_VERSION, REVERSE_INFORMATION_ELEMENT_PEN,
-    SET_HEADER_LEN, V9_OUT_BYTES, V9_OUT_PKTS,
+    IE_SOURCE_IPV4_ADDRESS, IE_SOURCE_TRANSPORT_PORT, IPFIX_FLOW_TIME_LEN, IPFIX_HEADER_LEN,
+    IPFIX_TEMPLATE_SET_ID, IPFIX_VERSION, MAX_MSG_SIZE, MIN_TEMPLATE_ID, NETFLOW9_ALIGNMENT,
+    NETFLOW9_FLOW_TIME_LEN, NETFLOW9_HEADER_LEN, NETFLOW9_TEMPLATE_FLOWSET_ID, NETFLOW9_VERSION,
+    REVERSE_INFORMATION_ELEMENT_PEN, SET_HEADER_LEN, V9_FIRST_SWITCHED, V9_LAST_SWITCHED,
+    V9_OUT_BYTES, V9_OUT_PKTS,
 };
 
 /// Which value of a conntrack event a field carries.
@@ -35,11 +37,13 @@ pub enum FieldSource {
     OrigPackets,
     ReplyBytes,
     ReplyPackets,
+    FlowStart,
+    FlowEnd,
 }
 
 impl FieldSource {
-    /// The width a non-counter source is always written at. Counters are
-    /// configurable and return `None`.
+    /// The width a source is always written at. Counters are configurable and
+    /// timestamps depend on the protocol, so both return `None`.
     pub const fn natural_len(self) -> Option<u16> {
         match self {
             FieldSource::NatEvent | FieldSource::Protocol => Some(1),
@@ -54,8 +58,24 @@ impl FieldSource {
             FieldSource::OrigBytes
             | FieldSource::OrigPackets
             | FieldSource::ReplyBytes
-            | FieldSource::ReplyPackets => None,
+            | FieldSource::ReplyPackets
+            | FieldSource::FlowStart
+            | FieldSource::FlowEnd => None,
         }
+    }
+
+    const fn is_counter(self) -> bool {
+        matches!(
+            self,
+            FieldSource::OrigBytes
+                | FieldSource::OrigPackets
+                | FieldSource::ReplyBytes
+                | FieldSource::ReplyPackets
+        )
+    }
+
+    const fn is_timestamp(self) -> bool {
+        matches!(self, FieldSource::FlowStart | FieldSource::FlowEnd)
     }
 }
 
@@ -86,6 +106,8 @@ pub enum Width {
     Fixed(u16),
     /// A byte or packet counter, sized by [`CounterWidth`].
     Counter,
+    /// A flow timestamp, sized by the protocol.
+    Timestamp,
 }
 
 /// One entry of a profile table.
@@ -123,6 +145,8 @@ pub const PROFILE_FULL: &[FieldShape] = &[
     field(FieldSource::OrigPackets, ie(IE_PACKET_DELTA_COUNT), Width::Counter),
     field(FieldSource::ReplyBytes, reverse_ie(IE_OCTET_DELTA_COUNT), Width::Counter),
     field(FieldSource::ReplyPackets, reverse_ie(IE_PACKET_DELTA_COUNT), Width::Counter),
+    field(FieldSource::FlowStart, ie(IE_FLOW_START_MILLISECONDS), Width::Timestamp),
+    field(FieldSource::FlowEnd, ie(IE_FLOW_END_MILLISECONDS), Width::Timestamp),
 ];
 
 /// For collectors that know the source-NAT elements but not the destination
@@ -141,6 +165,8 @@ pub const PROFILE_NAT_SOURCE: &[FieldShape] = &[
     field(FieldSource::OrigPackets, ie(IE_PACKET_DELTA_COUNT), Width::Counter),
     field(FieldSource::ReplyBytes, reverse_ie(IE_OCTET_DELTA_COUNT), Width::Counter),
     field(FieldSource::ReplyPackets, reverse_ie(IE_PACKET_DELTA_COUNT), Width::Counter),
+    field(FieldSource::FlowStart, ie(IE_FLOW_START_MILLISECONDS), Width::Timestamp),
+    field(FieldSource::FlowEnd, ie(IE_FLOW_END_MILLISECONDS), Width::Timestamp),
 ];
 
 /// Only elements every collector's base registry knows. This carries **no NAT
@@ -158,6 +184,8 @@ pub const PROFILE_FLOW_ONLY: &[FieldShape] = &[
     field(FieldSource::OrigPackets, ie(IE_PACKET_DELTA_COUNT), Width::Counter),
     field(FieldSource::ReplyBytes, reverse_ie(IE_OCTET_DELTA_COUNT), Width::Counter),
     field(FieldSource::ReplyPackets, reverse_ie(IE_PACKET_DELTA_COUNT), Width::Counter),
+    field(FieldSource::FlowStart, ie(IE_FLOW_START_MILLISECONDS), Width::Timestamp),
+    field(FieldSource::FlowEnd, ie(IE_FLOW_END_MILLISECONDS), Width::Timestamp),
 ];
 
 /// A declared width must match what the source actually produces, or the record
@@ -165,10 +193,13 @@ pub const PROFILE_FLOW_ONLY: &[FieldShape] = &[
 const fn shapes_are_consistent(shapes: &[FieldShape]) -> bool {
     let mut i = 0;
     while i < shapes.len() {
-        let ok = match (shapes[i].width, shapes[i].source.natural_len()) {
-            (Width::Fixed(declared), Some(natural)) => declared == natural,
-            (Width::Counter, None) => true,
-            _ => false,
+        let ok = match shapes[i].width {
+            Width::Fixed(declared) => match shapes[i].source.natural_len() {
+                Some(natural) => declared == natural,
+                None => false,
+            },
+            Width::Counter => shapes[i].source.is_counter(),
+            Width::Timestamp => shapes[i].source.is_timestamp(),
         };
         if !ok {
             return false;
@@ -220,6 +251,20 @@ impl Protocol {
         matches!(self, Protocol::Ipfix)
     }
 
+    /// How wide a flow timestamp is on the wire.
+    pub const fn flow_time_len(self) -> u16 {
+        match self {
+            Protocol::Ipfix => IPFIX_FLOW_TIME_LEN,
+            Protocol::Netflow9 => NETFLOW9_FLOW_TIME_LEN,
+        }
+    }
+
+    /// Whether flow timestamps count from the exporter's sysUpTime zero rather
+    /// than from the Unix epoch. That is v9's encoding; IPFIX is absolute.
+    pub const fn flow_time_is_uptime_relative(self) -> bool {
+        matches!(self, Protocol::Netflow9)
+    }
+
     /// Byte boundary that sets are padded to, if the protocol asks for it.
     pub const fn set_alignment(self) -> usize {
         match self {
@@ -243,6 +288,11 @@ const fn netflow9_type(source: FieldSource, ipfix_id: u16) -> u16 {
     match source {
         FieldSource::ReplyBytes => V9_OUT_BYTES,
         FieldSource::ReplyPackets => V9_OUT_PKTS,
+        // v9 has no absolute-time element at all: 152/153 are not in its field
+        // table, and FIRST/LAST_SWITCHED carry a different quantity — uptime
+        // milliseconds — which is why the value, not just the type, differs.
+        FieldSource::FlowStart => V9_FIRST_SWITCHED,
+        FieldSource::FlowEnd => V9_LAST_SWITCHED,
         _ => ipfix_id,
     }
 }
@@ -360,6 +410,7 @@ impl Template {
                     length: match shape.width {
                         Width::Fixed(n) => n,
                         Width::Counter => counter_width.bytes(),
+                        Width::Timestamp => protocol.flow_time_len(),
                     },
                     source: shape.source,
                 }
@@ -472,25 +523,35 @@ mod tests {
     /// The profile table in the README, which is what an operator picks from.
     /// Field count and record size are the two numbers they have to match
     /// against their collector, so a silent change to either is a bug.
+    ///
+    /// The two protocols agree on every field but the timestamps, which cost
+    /// 16 bytes under IPFIX and 8 under v9, so the sizes are listed per
+    /// protocol rather than shared.
     #[test]
     fn profiles_carry_the_documented_field_count_and_record_size() {
         let expected = [
-            (Profile::Full, 14, 58, 42),
-            (Profile::NatSource, 12, 52, 36),
-            (Profile::FlowOnly, 9, 45, 29),
+            (Profile::Full, 16, (74, 58), (66, 50)),
+            (Profile::NatSource, 14, (68, 52), (60, 44)),
+            (Profile::FlowOnly, 11, (61, 45), (53, 37)),
         ];
 
-        for (profile, fields, wide_record, narrow_record) in expected {
-            for protocol in ALL_PROTOCOLS {
+        for (profile, fields, ipfix_sizes, v9_sizes) in expected {
+            for (protocol, (wide_record, narrow_record)) in [
+                (Protocol::Ipfix, ipfix_sizes),
+                (Protocol::Netflow9, v9_sizes),
+            ] {
                 let wide = resolve(protocol, profile, CounterWidth::Eight);
                 assert_eq!(wide.field_count(), fields, "{profile:?} field count");
-                assert_eq!(wide.record_size, wide_record, "{profile:?} 8-byte counters");
+                assert_eq!(
+                    wide.record_size, wide_record,
+                    "{protocol:?}/{profile:?} 8-byte counters"
+                );
 
                 let narrow = resolve(protocol, profile, CounterWidth::Four);
                 assert_eq!(narrow.field_count(), fields, "{profile:?} field count");
                 assert_eq!(
                     narrow.record_size, narrow_record,
-                    "{profile:?} 4-byte counters"
+                    "{protocol:?}/{profile:?} 4-byte counters"
                 );
             }
         }
@@ -524,6 +585,8 @@ mod tests {
                 (2, None, 8),   // packetDeltaCount
                 (1, PEN, 8),    // reverseOctetDeltaCount
                 (2, PEN, 8),    // reversePacketDeltaCount
+                (152, None, 8), // flowStartMilliseconds
+                (153, None, 8), // flowEndMilliseconds
             ]
         );
     }
@@ -538,8 +601,15 @@ mod tests {
 
         assert_eq!(
             ids,
-            vec![230, 4, 8, 12, 7, 11, 225, 227, 226, 228, 1, 2, V9_OUT_BYTES, V9_OUT_PKTS]
+            vec![
+                230, 4, 8, 12, 7, 11, 225, 227, 226, 228, 1, 2, V9_OUT_BYTES, V9_OUT_PKTS,
+                V9_FIRST_SWITCHED, V9_LAST_SWITCHED,
+            ]
         );
+
+        // …and the timestamps shrink to the 32-bit uptime count v9 carries.
+        let widths: Vec<u16> = v9.fields[14..].iter().map(|f| f.length).collect();
+        assert_eq!(widths, vec![4, 4]);
     }
 
     /// IEs 23/24 mean postOctetDeltaCount/postPacketDeltaCount under IPFIX —
@@ -633,19 +703,16 @@ mod tests {
         for (protocol, profile, width) in every_configuration() {
             let template = resolve(protocol, profile, width);
             for field in &template.fields {
-                match field.source.natural_len() {
-                    Some(natural) => assert_eq!(
-                        field.length, natural,
-                        "{protocol:?}/{profile:?}: {:?} is a fixed-width source",
-                        field.source
-                    ),
-                    None => assert_eq!(
-                        field.length,
-                        width.bytes(),
-                        "{protocol:?}/{profile:?}: {:?} is a counter",
-                        field.source
-                    ),
-                }
+                let expected = match field.source.natural_len() {
+                    Some(natural) => natural,
+                    None if field.source.is_timestamp() => protocol.flow_time_len(),
+                    None => width.bytes(),
+                };
+                assert_eq!(
+                    field.length, expected,
+                    "{protocol:?}/{profile:?}: {:?}",
+                    field.source
+                );
             }
             let declared: usize = template.fields.iter().map(|f| f.length as usize).sum();
             assert_eq!(declared, template.record_size);
@@ -687,17 +754,21 @@ mod tests {
         let ipfix = resolve(Protocol::Ipfix, Profile::Full, CounterWidth::Eight);
         // IPFIX sets are not padded, so the size is exact for any count.
         for records in 0..4 {
-            assert_eq!(ipfix.data_set_size(records), SET_HEADER_LEN + records * 58);
+            assert_eq!(
+                ipfix.data_set_size(records),
+                SET_HEADER_LEN + records * ipfix.record_size
+            );
         }
 
-        // A 58-byte record leaves an odd v9 FlowSet for odd counts, which RFC
+        // A 66-byte record leaves an odd v9 FlowSet for odd counts, which RFC
         // 3954 asks to be padded up to a 4-byte boundary.
         let v9 = resolve(Protocol::Netflow9, Profile::Full, CounterWidth::Eight);
+        let unpadded = |records: usize| SET_HEADER_LEN + records * v9.record_size;
         for records in 0..4 {
             let size = v9.data_set_size(records);
             assert_eq!(size % NETFLOW9_ALIGNMENT, 0, "{records} records");
-            assert!(size >= SET_HEADER_LEN + records * 58);
-            assert!(size < SET_HEADER_LEN + records * 58 + NETFLOW9_ALIGNMENT);
+            assert!(size >= unpadded(records));
+            assert!(size < unpadded(records) + NETFLOW9_ALIGNMENT);
         }
     }
 

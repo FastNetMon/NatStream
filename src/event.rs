@@ -45,6 +45,13 @@ pub struct ConntrackEvent {
     pub orig_packets: u64,
     pub reply_bytes: u64,
     pub reply_packets: u64,
+    /// When the kernel first saw this flow, in nanoseconds since the Unix
+    /// epoch. `None` unless `nf_conntrack_timestamp` is enabled, since the
+    /// timestamp extension is not attached to a conntrack without it.
+    pub flow_start_ns: Option<u64>,
+    /// When the kernel tore the flow down, on the same clock. `None` on a
+    /// CREATE, which has not ended yet, and whenever `flow_start_ns` is.
+    pub flow_end_ns: Option<u64>,
 }
 
 impl fmt::Display for ConntrackEvent {

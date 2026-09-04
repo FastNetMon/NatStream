@@ -14,6 +14,7 @@ import os
 import socket
 import struct
 import subprocess
+import time
 
 from flowdecode import NAT44_SESSION_CREATE, NAT44_SESSION_DELETE, describe
 
@@ -36,11 +37,18 @@ IPV4_UDP_OVERHEAD = 28
 # Short enough to observe a retransmit without stretching the test out.
 TEMPLATE_INTERVAL = 2
 
-FIELDS_PER_PROFILE = {"full": 14, "nat-source": 12, "flow-only": 9}
+FIELDS_PER_PROFILE = {"full": 16, "nat-source": 14, "flow-only": 11}
+
+# Keyed by (profile, counter width), then by protocol: the two flow timestamps
+# are 8 bytes each under IPFIX and 4 each under NetFlow v9, which is the only
+# place the record layouts differ.
 RECORD_SIZES = {
-    ("full", "8"): 58, ("full", "4"): 42,
-    ("nat-source", "8"): 52, ("nat-source", "4"): 36,
-    ("flow-only", "8"): 45, ("flow-only", "4"): 29,
+    ("full", "8"): {"ipfix": 74, "netflow9": 66},
+    ("full", "4"): {"ipfix": 58, "netflow9": 50},
+    ("nat-source", "8"): {"ipfix": 68, "netflow9": 60},
+    ("nat-source", "4"): {"ipfix": 52, "netflow9": 44},
+    ("flow-only", "8"): {"ipfix": 61, "netflow9": 53},
+    ("flow-only", "4"): {"ipfix": 45, "netflow9": 37},
 }
 
 # Enough of the conntrack netlink API to ask the kernel to tear the table down.
@@ -248,9 +256,10 @@ def verify_export(collector, client_port, arrived, protocol, profile,
           f"template has {len(template.fields)} fields, "
           f"expected {expected_fields} for {profile}")
 
-    expected_size = RECORD_SIZES[(profile, counter_width)]
+    expected_size = RECORD_SIZES[(profile, counter_width)][protocol]
     check(template.record_size == expected_size,
-          f"record is {template.record_size}B, expected {expected_size}B")
+          f"record is {template.record_size}B, expected {expected_size}B "
+          f"for {protocol}")
 
     # A collector that ages templates out must be refreshed, so the template is
     # retransmitted rather than sent once at startup — and on a message of its
@@ -297,6 +306,33 @@ def verify_export(collector, client_port, arrived, protocol, profile,
         check(final["reverseOctetDeltaCount"] == len(REPLY) + IPV4_UDP_OVERHEAD,
               f"the DELETE reported {final['reverseOctetDeltaCount']} reply "
               f"bytes, expected {len(REPLY) + IPV4_UDP_OVERHEAD}{context}")
+
+    # ---- The flow timestamps ----
+    # A record with no usable timestamp is the bug this guards against: the
+    # collector cannot place the flow in time at all. Under IPFIX the field is
+    # an absolute epoch instant; under v9 it is milliseconds since the
+    # exporter's sysUpTime zero, which is what that message's header carries.
+    now_ms = int(time.time() * 1000)
+    for message in collector.messages:
+        for record in message.records:
+            start = record["flowStartMilliseconds"]
+            end = record["flowEndMilliseconds"]
+
+            check(end >= start,
+                  f"a record ended at {end} before it started at {start}{context}")
+
+            if protocol == "ipfix":
+                check(start > 0,
+                      f"a record reported flowStart={start}, the epoch — no "
+                      f"timestamp reached the record{context}")
+                check(abs(now_ms - start) < 3_600_000,
+                      f"flowStart={start} is not within an hour of now "
+                      f"({now_ms}); it is not epoch milliseconds{context}")
+            else:
+                check(start <= message.sys_up_time,
+                      f"FIRST_SWITCHED={start} is after the sysUpTime "
+                      f"{message.sys_up_time} of the packet carrying it, so it "
+                      f"is not on the exporter's uptime clock{context}")
 
     # ---- The transport ----
     expected_version = 10 if protocol == "ipfix" else 9

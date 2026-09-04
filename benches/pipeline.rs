@@ -23,24 +23,26 @@ use natstream::export::template::{CounterWidth, Profile, Protocol, Template};
 use natstream::export::{Encoder, template};
 use natstream::netlink::constants::{
     CTA_COUNTERS_BYTES, CTA_COUNTERS_ORIG, CTA_COUNTERS_PACKETS, CTA_COUNTERS_REPLY, CTA_IP_V4_DST,
-    CTA_IP_V4_SRC, CTA_PROTO_DST_PORT, CTA_PROTO_NUM, CTA_PROTO_SRC_PORT, CTA_STATUS, CTA_TUPLE_IP,
-    CTA_TUPLE_ORIG, CTA_TUPLE_PROTO, CTA_TUPLE_REPLY, IPCTNL_MSG_CT_DELETE, IPCTNL_MSG_CT_NEW,
-    IPS_SRC_NAT, NFNL_SUBSYS_CTNETLINK, NFPROTO_IPV4, NLA_ALIGNTO, NLA_HDRLEN, NLMSG_HDRLEN,
+    CTA_IP_V4_SRC, CTA_PROTO_DST_PORT, CTA_PROTO_NUM, CTA_PROTO_SRC_PORT, CTA_STATUS,
+    CTA_TIMESTAMP, CTA_TIMESTAMP_START, CTA_TIMESTAMP_STOP, CTA_TUPLE_IP, CTA_TUPLE_ORIG,
+    CTA_TUPLE_PROTO, CTA_TUPLE_REPLY, IPCTNL_MSG_CT_DELETE, IPCTNL_MSG_CT_NEW, IPS_SRC_NAT,
+    NFNL_SUBSYS_CTNETLINK, NFPROTO_IPV4, NLA_ALIGNTO, NLA_HDRLEN, NLMSG_HDRLEN,
 };
 use natstream::netlink::parse_conntrack_messages;
 
 mod fixture {
     use super::{
         CTA_COUNTERS_BYTES, CTA_COUNTERS_PACKETS, CTA_IP_V4_DST, CTA_IP_V4_SRC, CTA_PROTO_DST_PORT,
-        CTA_PROTO_NUM, CTA_PROTO_SRC_PORT, CTA_TUPLE_IP, CTA_TUPLE_PROTO, NFNL_SUBSYS_CTNETLINK,
-        NLA_ALIGNTO, NLA_HDRLEN, NLMSG_HDRLEN,
+        CTA_PROTO_NUM, CTA_PROTO_SRC_PORT, CTA_TIMESTAMP, CTA_TIMESTAMP_START, CTA_TIMESTAMP_STOP,
+        CTA_TUPLE_IP, CTA_TUPLE_PROTO, NFNL_SUBSYS_CTNETLINK, NLA_ALIGNTO, NLA_HDRLEN,
+        NLMSG_HDRLEN,
     };
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/support/netlink.rs"
     ));
 }
-use fixture::{attr, counters, ct_event, tuple};
+use fixture::{attr, counters, ct_event, timestamp, tuple};
 
 // ---- Building netlink datagrams as the kernel delivers them ----
 
@@ -80,6 +82,16 @@ fn nat_event(index: u32, msg_type: u8) -> Vec<u8> {
         attrs.push(counters(CTA_COUNTERS_ORIG, 12, 4_096));
         attrs.push(counters(CTA_COUNTERS_REPLY, 9, 60_000));
     }
+    // The timestamp extension rides along on every event once
+    // nf_conntrack_timestamp is on, with a zero stop until teardown.
+    attrs.push(timestamp(
+        1_700_000_000_000_000_000 + u64::from(index),
+        if counted {
+            1_700_000_030_000_000_000 + u64::from(index)
+        } else {
+            0
+        },
+    ));
     ct_event(msg_type, NFPROTO_IPV4, &attrs)
 }
 
@@ -146,6 +158,8 @@ fn sample_event() -> ConntrackEvent {
         orig_packets: 12,
         reply_bytes: 60_000,
         reply_packets: 9,
+        flow_start_ns: Some(1_700_000_000_000_000_000),
+        flow_end_ns: Some(1_700_000_030_000_000_000),
     }
 }
 

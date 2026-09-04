@@ -2,6 +2,12 @@ use std::net::Ipv4Addr;
 
 use crate::event::{ConntrackEvent, NatEventType};
 
+/// The fixture flow's start and end, as the kernel would report them: epoch
+/// nanoseconds, one second apart, at a round millisecond so a test can assert
+/// on the exported milliseconds exactly.
+pub(crate) const FIXTURE_START_NS: u64 = 1_700_000_000_000_000_000;
+pub(crate) const FIXTURE_END_NS: u64 = FIXTURE_START_NS + 1_000_000_000;
+
 pub(crate) fn event(protocol: u8) -> ConntrackEvent {
     ConntrackEvent {
         nat_event: NatEventType::Create,
@@ -18,6 +24,8 @@ pub(crate) fn event(protocol: u8) -> ConntrackEvent {
         orig_packets: 7,
         reply_bytes: 900,
         reply_packets: 9,
+        flow_start_ns: Some(FIXTURE_START_NS),
+        flow_end_ns: Some(FIXTURE_END_NS),
     }
 }
 

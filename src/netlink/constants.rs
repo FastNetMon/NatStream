@@ -38,6 +38,7 @@ pub const CTA_TUPLE_REPLY: u16 = 2;
 pub const CTA_STATUS: u16 = 3;
 pub const CTA_COUNTERS_ORIG: u16 = 9;
 pub const CTA_COUNTERS_REPLY: u16 = 10;
+pub const CTA_TIMESTAMP: u16 = 20;
 
 // Conntrack tuple attribute types
 pub const CTA_TUPLE_IP: u16 = 1;
@@ -55,6 +56,12 @@ pub const CTA_PROTO_DST_PORT: u16 = 3;
 // Conntrack counter attribute types
 pub const CTA_COUNTERS_PACKETS: u16 = 1;
 pub const CTA_COUNTERS_BYTES: u16 = 2;
+
+// Conntrack timestamp attribute types. Both are 64-bit nanosecond counts taken
+// from the kernel's real-time clock, so they are directly comparable with the
+// Unix epoch — and only present when nf_conntrack_timestamp is enabled.
+pub const CTA_TIMESTAMP_START: u16 = 1;
+pub const CTA_TIMESTAMP_STOP: u16 = 2;
 
 // Conntrack status flags
 pub const IPS_SRC_NAT: u32 = 1 << 4; // 0x10

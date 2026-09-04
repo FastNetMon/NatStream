@@ -1,12 +1,15 @@
-//! The data record body, which is identical under every export protocol.
+//! The data record body, which is very nearly identical under every export
+//! protocol.
 //!
 //! IPFIX and `NetFlow` v9 differ in their message header and in how a template is
 //! described, but a record is just the field values concatenated in template
-//! order — so this is written once and shared.
+//! order — so this is written once and shared. The one value that is not shared
+//! is a flow timestamp, which v9 measures against its own sysUpTime; see
+//! [`TimeBase`].
 
 use crate::event::ConntrackEvent;
 
-use super::template::{FieldSource, ResolvedField};
+use super::template::{FieldSource, Protocol, ResolvedField};
 
 /// A field's value, before it is written at the width the template advertises.
 enum Value {
@@ -14,9 +17,71 @@ enum Value {
     Port(u16),
     Addr([u8; 4]),
     Counter(u64),
+    Timestamp(u64),
 }
 
-fn value_of(source: FieldSource, event: &ConntrackEvent) -> Value {
+/// What a flow timestamp is measured against, which is the one part of a record
+/// the two protocols do not agree on.
+///
+/// IPFIX carries `flowStart/EndMilliseconds`, absolute milliseconds since the
+/// Unix epoch. `NetFlow` v9 carries `FIRST/LAST_SWITCHED`, milliseconds counted
+/// from the same zero as its header's sysUpTime — so encoding one needs to know
+/// where that zero is.
+#[derive(Debug, Clone, Copy)]
+pub struct TimeBase {
+    /// Wall clock when the exporter last looked, in nanoseconds since the
+    /// epoch. Stands in for a flow timestamp the kernel did not report.
+    pub observed_ns: u64,
+    /// Epoch milliseconds at the exporter's sysUpTime zero.
+    pub uptime_zero_ms: u64,
+    /// v9 counts from `uptime_zero_ms`, IPFIX from the epoch.
+    pub relative: bool,
+}
+
+impl TimeBase {
+    pub fn new(protocol: Protocol, observed_ns: u64, uptime_zero_ms: u64) -> Self {
+        TimeBase {
+            observed_ns,
+            uptime_zero_ms,
+            relative: protocol.flow_time_is_uptime_relative(),
+        }
+    }
+
+    /// An epoch-nanosecond instant, in the units the protocol's timestamp
+    /// element carries.
+    fn encode(self, ns: u64) -> u64 {
+        let ms = ns / 1_000_000;
+        if self.relative {
+            // A flow that began before this exporter did has no representation
+            // in an uptime-relative field, so it reports the earliest instant
+            // the field can express rather than wrapping to a huge uptime.
+            // Every DELETE for a session that outlived a restart lands here,
+            // which is one reason to prefer IPFIX.
+            ms.saturating_sub(self.uptime_zero_ms)
+        } else {
+            ms
+        }
+    }
+
+    /// When the flow started, falling back to the observation time when
+    /// `nf_conntrack_timestamp` is off and the kernel reported nothing.
+    fn start_of(self, event: &ConntrackEvent) -> u64 {
+        self.encode(event.flow_start_ns.unwrap_or(self.observed_ns))
+    }
+
+    /// When the flow ended. A CREATE has not ended, so it reports the instant
+    /// it began — a zero-length flow, which is what a session-create record is.
+    fn end_of(self, event: &ConntrackEvent) -> u64 {
+        self.encode(
+            event
+                .flow_end_ns
+                .or(event.flow_start_ns)
+                .unwrap_or(self.observed_ns),
+        )
+    }
+}
+
+fn value_of(source: FieldSource, event: &ConntrackEvent, time: TimeBase) -> Value {
     match source {
         FieldSource::NatEvent => Value::Byte(event.nat_event.nat_event_code()),
         FieldSource::Protocol => Value::Byte(event.protocol),
@@ -32,6 +97,8 @@ fn value_of(source: FieldSource, event: &ConntrackEvent) -> Value {
         FieldSource::OrigPackets => Value::Counter(event.orig_packets),
         FieldSource::ReplyBytes => Value::Counter(event.reply_bytes),
         FieldSource::ReplyPackets => Value::Counter(event.reply_packets),
+        FieldSource::FlowStart => Value::Timestamp(time.start_of(event)),
+        FieldSource::FlowEnd => Value::Timestamp(time.end_of(event)),
     }
 }
 
@@ -54,6 +121,7 @@ pub fn write_record(
     offset: &mut usize,
     fields: &[ResolvedField],
     event: &ConntrackEvent,
+    time: TimeBase,
 ) -> u64 {
     let mut saturated = 0;
 
@@ -64,7 +132,7 @@ pub fn write_record(
             "field width does not match its source"
         );
 
-        match value_of(field.source, event) {
+        match value_of(field.source, event, time) {
             Value::Byte(value) => {
                 buf[*offset] = value;
                 *offset += 1;
@@ -90,6 +158,15 @@ pub fn write_record(
                 buf[*offset..*offset + len].copy_from_slice(&value.to_be_bytes()[8 - len..]);
                 *offset += len;
             }
+            Value::Timestamp(value) => {
+                // Unlike a counter this truncates rather than clamps, because
+                // the only narrow case is v9's 32-bit uptime count, which wraps
+                // every 49.7 days — and the header's own sysUpTime wraps with
+                // it. Clamping would make a flow timestamp disagree with the
+                // sysUpTime a collector reads it against.
+                buf[*offset..*offset + len].copy_from_slice(&value.to_be_bytes()[8 - len..]);
+                *offset += len;
+            }
         }
     }
 
@@ -104,7 +181,17 @@ mod tests {
         DEFAULT_TEMPLATE_ID, NAT44_SESSION_CREATE, NAT44_SESSION_DELETE,
     };
     use crate::export::template::{CounterWidth, Profile, Protocol, Template};
-    use crate::export::test_fixture::{be16, be32, be64, event as fixture_event};
+    use crate::export::test_fixture::{
+        FIXTURE_END_NS, FIXTURE_START_NS, be16, be32, be64, event as fixture_event,
+    };
+
+    /// The exporter came up five seconds before the fixture flow started, and
+    /// looks at the clock half a second after it ended.
+    const UPTIME_ZERO_MS: u64 = FIXTURE_START_NS / 1_000_000 - 5_000;
+    const OBSERVED_NS: u64 = FIXTURE_END_NS + 500_000_000;
+
+    const FIXTURE_START_MS: u64 = FIXTURE_START_NS / 1_000_000;
+    const FIXTURE_END_MS: u64 = FIXTURE_END_NS / 1_000_000;
 
     fn event() -> ConntrackEvent {
         fixture_event(17)
@@ -114,11 +201,16 @@ mod tests {
         Template::resolve(Protocol::Ipfix, profile, width, DEFAULT_TEMPLATE_ID).unwrap()
     }
 
+    fn time_base(protocol: Protocol) -> TimeBase {
+        TimeBase::new(protocol, OBSERVED_NS, UPTIME_ZERO_MS)
+    }
+
     /// Encode one record on its own, returning the bytes and the clamp count.
     fn encode(template: &Template, event: &ConntrackEvent) -> (Vec<u8>, u64) {
         let mut buf = vec![0u8; template.record_size];
         let mut offset = 0;
-        let saturated = write_record(&mut buf, &mut offset, &template.fields, event);
+        let time = time_base(template.protocol);
+        let saturated = write_record(&mut buf, &mut offset, &template.fields, event, time);
         assert_eq!(
             offset, template.record_size,
             "a record must occupy exactly the advertised size"
@@ -146,6 +238,9 @@ mod tests {
         assert_eq!(be64(&r[34..42]), 7);
         assert_eq!(be64(&r[42..50]), 900);
         assert_eq!(be64(&r[50..58]), 9);
+        assert_eq!(be64(&r[58..66]), FIXTURE_START_MS, "flowStartMilliseconds");
+        assert_eq!(be64(&r[66..74]), FIXTURE_END_MS, "flowEndMilliseconds");
+        assert_eq!(r.len(), 74);
     }
 
     #[test]
@@ -169,7 +264,7 @@ mod tests {
         let (r, saturated) = encode(&template, &event());
 
         assert_eq!(saturated, 0);
-        assert_eq!(r.len(), 42);
+        assert_eq!(r.len(), 58);
         // Everything up to the counters is byte-identical to the wide record.
         let (wide, _) = encode(
             &self::template(Profile::Full, CounterWidth::Eight),
@@ -181,6 +276,9 @@ mod tests {
         assert_eq!(be32(&r[30..34]), 7);
         assert_eq!(be32(&r[34..38]), 900);
         assert_eq!(be32(&r[38..42]), 9);
+        // The timestamps keep their own width whatever the counters do.
+        assert_eq!(be64(&r[42..50]), FIXTURE_START_MS);
+        assert_eq!(be64(&r[50..58]), FIXTURE_END_MS);
     }
 
     /// A `flow-only` record stops after the five-tuple and the counters — no
@@ -190,7 +288,7 @@ mod tests {
         let template = template(Profile::FlowOnly, CounterWidth::Eight);
         let (r, _) = encode(&template, &event());
 
-        assert_eq!(r.len(), 45);
+        assert_eq!(r.len(), 61);
         assert_eq!(r[0], 17, "the record now opens on the protocol");
         assert_eq!(&r[1..5], &[192, 168, 1, 10], "pre-NAT source");
         assert_eq!(&r[5..9], &[8, 8, 8, 8]);
@@ -200,6 +298,8 @@ mod tests {
         assert_eq!(be64(&r[21..29]), 7);
         assert_eq!(be64(&r[29..37]), 900);
         assert_eq!(be64(&r[37..45]), 9);
+        assert_eq!(be64(&r[45..53]), FIXTURE_START_MS);
+        assert_eq!(be64(&r[53..61]), FIXTURE_END_MS);
 
         // The translated address must not appear anywhere in the record.
         assert!(
@@ -213,13 +313,86 @@ mod tests {
         let template = template(Profile::NatSource, CounterWidth::Eight);
         let (r, _) = encode(&template, &event());
 
-        assert_eq!(r.len(), 52);
+        assert_eq!(r.len(), 68);
         assert_eq!(r[0], NAT44_SESSION_CREATE);
         assert_eq!(&r[14..18], &[203, 0, 113, 5], "postNATSourceIPv4Address");
         assert_eq!(be16(&r[18..20]), 40000);
         // The counters follow immediately; no destination translation.
         assert_eq!(be64(&r[20..28]), 700);
         assert_eq!(be64(&r[28..36]), 7);
+    }
+
+    // ---- Flow timestamps ----
+
+    /// Without `nf_conntrack_timestamp` the kernel reports nothing, and a
+    /// record has to say something: when the exporter saw the event. That is
+    /// wrong by however long the flow had already been running, but it is a
+    /// real instant, which is what a collector needs to place the flow at all.
+    #[test]
+    fn a_flow_the_kernel_did_not_timestamp_falls_back_to_the_observation_time() {
+        let template = template(Profile::Full, CounterWidth::Eight);
+
+        let mut ev = event();
+        ev.flow_start_ns = None;
+        ev.flow_end_ns = None;
+        let (r, _) = encode(&template, &ev);
+
+        let observed_ms = OBSERVED_NS / 1_000_000;
+        assert_eq!(be64(&r[58..66]), observed_ms);
+        assert_eq!(be64(&r[66..74]), observed_ms);
+    }
+
+    /// A CREATE has not ended, so it reports the instant it began rather than
+    /// stretching the flow out to when the exporter happened to look.
+    #[test]
+    fn a_create_reports_the_instant_it_began_as_both_ends() {
+        let template = template(Profile::Full, CounterWidth::Eight);
+
+        let mut ev = event();
+        ev.flow_end_ns = None;
+        let (r, _) = encode(&template, &ev);
+
+        assert_eq!(be64(&r[58..66]), FIXTURE_START_MS);
+        assert_eq!(be64(&r[66..74]), FIXTURE_START_MS, "a zero-length flow");
+    }
+
+    fn v9_template() -> Template {
+        Template::resolve(
+            Protocol::Netflow9,
+            Profile::Full,
+            CounterWidth::Eight,
+            DEFAULT_TEMPLATE_ID,
+        )
+        .unwrap()
+    }
+
+    /// v9's `FIRST`/`LAST_SWITCHED` are milliseconds since the exporter's
+    /// sysUpTime zero, not since the epoch — a different quantity from IPFIX's,
+    /// not just a narrower one.
+    #[test]
+    fn netflow9_reports_flow_times_against_its_own_uptime() {
+        let template = v9_template();
+        let (r, _) = encode(&template, &event());
+
+        assert_eq!(r.len(), 66, "the timestamps are 4 bytes each under v9");
+        // The fixture exporter came up 5s before the flow, which ran for 1s.
+        assert_eq!(be32(&r[58..62]), 5_000, "FIRST_SWITCHED");
+        assert_eq!(be32(&r[62..66]), 6_000, "LAST_SWITCHED");
+    }
+
+    /// A session that outlived a restart has a start with no representation in
+    /// an uptime-relative field. Reporting zero says "at or before I came up";
+    /// wrapping would say the flow started 49 days in the future.
+    #[test]
+    fn a_netflow9_flow_older_than_the_exporter_reports_the_start_of_its_uptime() {
+        let template = v9_template();
+
+        let mut ev = event();
+        ev.flow_start_ns = Some((UPTIME_ZERO_MS - 60_000) * 1_000_000);
+        let (r, _) = encode(&template, &ev);
+
+        assert_eq!(be32(&r[58..62]), 0, "clamped, not wrapped to a huge uptime");
+        assert_eq!(be32(&r[62..66]), 6_000, "the end is still representable");
     }
 
     // ---- Counter clamping ----

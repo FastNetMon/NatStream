@@ -41,6 +41,8 @@ IPFIX_ELEMENTS = {
     (None, 8): "sourceIPv4Address",
     (None, 11): "destinationTransportPort",
     (None, 12): "destinationIPv4Address",
+    (None, 152): "flowStartMilliseconds",
+    (None, 153): "flowEndMilliseconds",
     (None, 225): "postNATSourceIPv4Address",
     (None, 226): "postNATDestinationIPv4Address",
     (None, 227): "postNAPTSourceTransportPort",
@@ -51,11 +53,19 @@ IPFIX_ELEMENTS = {
 }
 
 # NetFlow v9 has no enterprise mechanism, so the reverse counters arrive as the
-# dedicated OUT_BYTES / OUT_PKTS types instead. Everything else matches.
+# dedicated OUT_BYTES / OUT_PKTS types instead. It has no absolute-time element
+# at all, so the flow times arrive as FIRST/LAST_SWITCHED, which count
+# milliseconds from the header's sysUpTime rather than from the epoch — the
+# names are normalised onto the IPFIX ones, but the values are not comparable
+# across protocols. Everything else matches.
 NETFLOW9_ELEMENTS = {
+    21: "flowEndMilliseconds",
+    22: "flowStartMilliseconds",
     23: "reverseOctetDeltaCount",
     24: "reversePacketDeltaCount",
 }
+
+TIMESTAMP_FIELDS = {"flowStartMilliseconds", "flowEndMilliseconds"}
 
 ADDRESS_FIELDS = {
     "sourceIPv4Address",
@@ -102,14 +112,18 @@ class Message:
     """One decoded export packet."""
 
     __slots__ = ("version", "sequence_number", "domain_id", "export_time",
-                 "count", "templates", "records", "raw")
+                 "sys_up_time", "count", "templates", "records", "raw")
 
-    def __init__(self, version, sequence_number, domain_id, export_time, count,
-                 templates, records, raw):
+    def __init__(self, version, sequence_number, domain_id, export_time,
+                 sys_up_time, count, templates, records, raw):
         self.version = version
         self.sequence_number = sequence_number
         self.domain_id = domain_id
         self.export_time = export_time
+        # NetFlow v9 only: milliseconds since the exporter started, which is
+        # what its FIRST/LAST_SWITCHED are counted from. IPFIX has no such
+        # field and carries absolute times instead, so this is None there.
+        self.sys_up_time = sys_up_time
         self.count = count
         self.templates = templates
         self.records = records
@@ -216,11 +230,12 @@ def decode(datagram, templates=None):
                 f"IPFIX header claims {length} bytes, datagram is {len(datagram)}")
         offset = IPFIX_HEADER_LEN
         count = None
+        sys_up_time = None
         template_set_id = IPFIX_TEMPLATE_SET_ID
     elif version == NETFLOW9_VERSION:
         if len(datagram) < NETFLOW9_HEADER_LEN:
             raise DecodeError("short NetFlow v9 header")
-        count, _uptime, export_time, sequence, domain_id = struct.unpack_from(
+        count, sys_up_time, export_time, sequence, domain_id = struct.unpack_from(
             "!HIIII", datagram, 2)
         offset = NETFLOW9_HEADER_LEN
         template_set_id = NETFLOW9_TEMPLATE_FLOWSET_ID
@@ -255,7 +270,7 @@ def decode(datagram, templates=None):
 
         offset += set_length
 
-    return Message(version, sequence, domain_id, export_time, count,
+    return Message(version, sequence, domain_id, export_time, sys_up_time, count,
                    new_templates, records, datagram)
 
 
@@ -356,7 +371,8 @@ def describe(record):
         f"nat={get('postNATSourceIPv4Address')}:{get('postNAPTSourceTransportPort')} -> "
         f"{get('postNATDestinationIPv4Address')}:{get('postNAPTDestinationTransportPort')} "
         f"orig={get('octetDeltaCount')}/{get('packetDeltaCount')} "
-        f"reply={get('reverseOctetDeltaCount')}/{get('reversePacketDeltaCount')}"
+        f"reply={get('reverseOctetDeltaCount')}/{get('reversePacketDeltaCount')} "
+        f"time={get('flowStartMilliseconds')}..{get('flowEndMilliseconds')}"
     )
 
 

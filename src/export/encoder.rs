@@ -1,9 +1,9 @@
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::event::ConntrackEvent;
 
 use super::elements::{ENTERPRISE_BIT, MAX_MSG_SIZE, SET_HEADER_LEN};
-use super::record::write_record;
+use super::record::{TimeBase, write_record};
 use super::template::{Protocol, Template, align_up};
 
 #[inline]
@@ -47,10 +47,39 @@ pub struct Encoder {
     saturated_counters: u64,
     /// Reference point for `NetFlow` v9's sysUpTime.
     started: Instant,
+    /// Wall clock at `started`, in epoch milliseconds. v9 flow timestamps count
+    /// from the same zero as sysUpTime, and the kernel reports a flow's times
+    /// against the epoch, so converting between the two needs this. A step in
+    /// the wall clock therefore skews v9 flow times against a sysUpTime taken
+    /// from the monotonic one; IPFIX, being absolute, is unaffected.
+    uptime_zero_ms: u64,
+    /// Wall clock when the current message was begun, in epoch nanoseconds.
+    /// Read once per message rather than once per record: it is only ever a
+    /// stand-in for a timestamp the kernel did not report, and a message is
+    /// filled and flushed well inside the millisecond the field carries.
+    observed_ns: u64,
+}
+
+/// Time since the Unix epoch, or zero if the clock is set before it.
+fn epoch_now() -> Duration {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+}
+
+/// Epoch nanoseconds, saturating rather than wrapping. The saturation point is
+/// the year 2554, well past the 2106 wrap of the protocols' own time fields.
+fn epoch_now_ns() -> u64 {
+    u64::try_from(epoch_now().as_nanos()).unwrap_or(u64::MAX)
 }
 
 impl Encoder {
     pub fn new(observation_domain_id: u32, template: Template) -> Self {
+        // Taken together so that sysUpTime zero and its wall-clock equivalent
+        // name the same instant.
+        let started = Instant::now();
+        let now = epoch_now();
+
         Encoder {
             buf: [0u8; MAX_MSG_SIZE],
             offset: 0,
@@ -62,8 +91,15 @@ impl Encoder {
             observation_domain_id,
             template,
             saturated_counters: 0,
-            started: Instant::now(),
+            started,
+            uptime_zero_ms: u64::try_from(now.as_millis()).unwrap_or(u64::MAX),
+            observed_ns: u64::try_from(now.as_nanos()).unwrap_or(u64::MAX),
         }
+    }
+
+    /// What flow timestamps in this message are measured against.
+    fn time_base(&self) -> TimeBase {
+        TimeBase::new(self.protocol(), self.observed_ns, self.uptime_zero_ms)
     }
 
     fn protocol(&self) -> Protocol {
@@ -86,6 +122,7 @@ impl Encoder {
         self.record_count = 0;
         self.data_set_open = false;
         self.template_included = include_template;
+        self.observed_ns = epoch_now_ns();
 
         // Reserve space for the message header (filled in finalize)
         self.offset = self.protocol().header_len();
@@ -119,13 +156,14 @@ impl Encoder {
             self.data_set_open = true;
         }
 
+        let time = self.time_base();
         let Encoder {
             buf,
             offset,
             template,
             ..
         } = self;
-        let saturated = write_record(buf, offset, &template.fields, event);
+        let saturated = write_record(buf, offset, &template.fields, event, time);
 
         self.saturated_counters += saturated;
         self.record_count += 1;
@@ -162,10 +200,7 @@ impl Encoder {
         // Export Time is a 32-bit count of seconds in both protocols, so this
         // is the field's own width. It wraps in 2106.
         #[allow(clippy::cast_possible_truncation)]
-        let unix_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as u32;
+        let unix_secs = epoch_now().as_secs() as u32;
         let count = self.record_count;
 
         let version = self.protocol().version().to_be_bytes();
@@ -299,14 +334,17 @@ mod tests {
         })
     }
 
-    /// Captured from the exporter on the wire before the field table was
-    /// introduced, with the export time zeroed. The default configuration must
-    /// keep producing exactly these bytes.
-    const GOLDEN_IPFIX_TEMPLATE_MESSAGE: &str = "000a005800000000000000000000000000020048\
-                                                 0100000e00e600010004000100080004000c0004\
+    /// Captured from the exporter on the wire, with the export time zeroed. The
+    /// default configuration must keep producing exactly these bytes.
+    ///
+    /// It last changed when the flow timestamps (IEs 152/153) were appended;
+    /// changing it again means every deployed collector has to be re-checked,
+    /// so it is meant to be hard to do by accident.
+    const GOLDEN_IPFIX_TEMPLATE_MESSAGE: &str = "000a006000000000000000000000000000020050\
+                                                 0100001000e600010004000100080004000c0004\
                                                  00070002000b000200e1000400e3000200e20004\
                                                  00e4000200010008000200088001000800007279\
-                                                 8002000800007279";
+                                                 80020008000072790098000800990008";
 
     #[test]
     fn the_default_template_message_is_unchanged_on_the_wire() {
@@ -360,7 +398,7 @@ mod tests {
         assert_eq!(be16(&msg[16..18]), IPFIX_TEMPLATE_SET_ID);
         assert_eq!(be16(&msg[18..20]) as usize, set_size);
         assert_eq!(be16(&msg[20..22]), DEFAULT_TEMPLATE_ID);
-        assert_eq!(be16(&msg[22..24]), 14);
+        assert_eq!(be16(&msg[22..24]), 16);
     }
 
     #[test]
@@ -398,7 +436,7 @@ mod tests {
         }
 
         assert_eq!(offset, msg.len(), "template set consumes the whole message");
-        assert_eq!(record_size, 58);
+        assert_eq!(record_size, 74);
     }
 
     #[test]
@@ -555,7 +593,7 @@ mod tests {
         assert!(be32(&msg[8..12]) > 0, "unix seconds");
         assert_eq!(be32(&msg[12..16]), 0, "first packet is sequence 0");
         assert_eq!(be32(&msg[16..20]), 7, "source id");
-        assert_eq!(msg.len(), NETFLOW9_HEADER_LEN + SET_HEADER_LEN + 58 + 2);
+        assert_eq!(msg.len(), NETFLOW9_HEADER_LEN + SET_HEADER_LEN + 66 + 2);
     }
 
     #[test]
@@ -622,7 +660,7 @@ mod tests {
         assert_eq!(be16(&msg[20..22]), NETFLOW9_TEMPLATE_FLOWSET_ID);
         assert_eq!(be16(&msg[22..24]) as usize, set_size);
         assert_eq!(be16(&msg[24..26]), DEFAULT_TEMPLATE_ID);
-        assert_eq!(be16(&msg[26..28]), 14);
+        assert_eq!(be16(&msg[26..28]), 16);
 
         // Specifiers are a flat (type, length) pair: stride is always 4 and no
         // enterprise bit is ever set.
@@ -649,7 +687,7 @@ mod tests {
 
     #[test]
     fn netflow9_pads_data_flowsets_to_a_four_byte_boundary() {
-        // 58-byte records leave an odd FlowSet length for odd record counts.
+        // 66-byte records leave an odd FlowSet length for odd record counts.
         for records in 1..=4 {
             let mut enc = v9_encoder();
             enc.begin_message(false);
@@ -667,7 +705,7 @@ mod tests {
             );
             assert_eq!(
                 flowset_len,
-                SET_HEADER_LEN + records as usize * 58 + (records as usize % 2) * 2,
+                SET_HEADER_LEN + records as usize * 66 + (records as usize % 2) * 2,
                 "length includes the padding"
             );
             assert_eq!(msg.len(), NETFLOW9_HEADER_LEN + flowset_len);
@@ -683,7 +721,66 @@ mod tests {
 
         assert_eq!(count, 0);
         assert_eq!(msg.len(), NETFLOW9_HEADER_LEN + set_size);
-        assert_eq!(msg.len(), 84, "20-byte header plus a 64-byte template");
+        assert_eq!(msg.len(), 92, "20-byte header plus a 72-byte template");
+    }
+
+    /// The header's sysUpTime and the record's `FIRST`/`LAST_SWITCHED` have to be
+    /// read against each other, so they must come from the same zero. This is
+    /// the join between the encoder's clock and the record writer's.
+    #[test]
+    fn netflow9_flow_times_share_the_clock_with_sys_up_time() {
+        let mut enc = Encoder::new(0, v9_template(Profile::Full, CounterWidth::Eight));
+
+        // A flow the kernel did not timestamp, so the record reports when the
+        // exporter observed it — which is inside this message's lifetime.
+        let mut ev = event();
+        ev.flow_start_ns = None;
+        ev.flow_end_ns = None;
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        enc.begin_message(false);
+        assert!(enc.add_record(&ev));
+        let (msg, _) = enc.finalize();
+
+        let sys_up_time = be32(&msg[4..8]);
+        let first_switched = be32(&msg[24 + 58..24 + 62]);
+        let last_switched = be32(&msg[24 + 62..24 + 66]);
+
+        assert!(sys_up_time >= 20, "the exporter has been up for 20ms");
+        assert!(
+            first_switched <= sys_up_time,
+            "a flow cannot be switched after the packet reporting it was built: \
+             {first_switched} > {sys_up_time}"
+        );
+        // Both were taken at begin_message, a message's worth of work before
+        // the sysUpTime in the header.
+        assert!(sys_up_time - first_switched < 1_000);
+        assert_eq!(first_switched, last_switched);
+    }
+
+    /// IPFIX carries the same instant as absolute epoch milliseconds, which is
+    /// what makes it the protocol that survives an exporter restart.
+    #[test]
+    fn ipfix_flow_times_are_absolute_epoch_milliseconds() {
+        let mut enc = encoder();
+
+        let mut ev = event();
+        ev.flow_start_ns = None;
+        ev.flow_end_ns = None;
+
+        enc.begin_message(false);
+        assert!(enc.add_record(&ev));
+        let (msg, _) = enc.finalize();
+
+        let export_time = u64::from(be32(&msg[4..8]));
+        let flow_start_ms = be64(&msg[20 + 58..20 + 66]);
+
+        // Both were read from the same clock a message apart, so they land in
+        // the same second or the one either side of a tick.
+        assert!(
+            export_time.abs_diff(flow_start_ms / 1_000) <= 1,
+            "flow start {flow_start_ms}ms is not the export time {export_time}s"
+        );
     }
 
     #[test]

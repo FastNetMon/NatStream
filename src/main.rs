@@ -49,6 +49,7 @@ const MAX_BATCHES_PER_POLL: usize = 64;
 
 const CONNTRACK_ACCT_SYSCTL: &str = "/proc/sys/net/netfilter/nf_conntrack_acct";
 const CONNTRACK_EVENTS_SYSCTL: &str = "/proc/sys/net/netfilter/nf_conntrack_events";
+const CONNTRACK_TIMESTAMP_SYSCTL: &str = "/proc/sys/net/netfilter/nf_conntrack_timestamp";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -812,6 +813,16 @@ fn apply_conntrack_sysctl_settings(args: &Args) -> Result<()> {
     // That is degraded, not fatal.
     if let Err(e) = set_proc_sysctl(CONNTRACK_ACCT_SYSCTL, "1") {
         warn!("conntrack accounting unavailable, counters will be zero: {e:#}");
+    }
+
+    // Likewise for timestamping: without it the kernel attaches no timestamp
+    // extension to a conntrack, so a record's flow times fall back to when the
+    // exporter saw the event rather than when the flow actually ran.
+    if let Err(e) = set_proc_sysctl(CONNTRACK_TIMESTAMP_SYSCTL, "1") {
+        warn!(
+            "conntrack timestamping unavailable, flow timestamps will report \
+             when the event was observed rather than when the flow ran: {e:#}"
+        );
     }
 
     Ok(())

@@ -73,7 +73,7 @@ syscall filter, and no new privileges). `systemd-analyze security` rates it 2.6.
 
 One directive is deliberately absent: `ProtectKernelTunables=yes` would remount
 `/proc/sys` read-only and break the sysctl setup the exporter does at startup.
-If you would rather lock that down, set the two sysctls declaratively in
+If you would rather lock that down, set the three sysctls declaratively in
 `/etc/sysctl.d/`, add `--no-sysctl` to `EXPORTER_OPTS`, and then add
 `ProtectKernelTunables=yes` to a unit override.
 
@@ -82,20 +82,24 @@ If you would rather lock that down, set the two sysctls declaratively in
 - Linux (Netlink netfilter API required)
 - `CAP_NET_ADMIN` (or root) for netlink socket setup and buffer/socket options
 
-On startup the exporter sets `nf_conntrack_events=1`, without which there are no
-events to export at all, and `nf_conntrack_acct=1`, without which every counter
-is zero. Failing to enable events is fatal; failing to enable accounting only
-warns. Use `--no-sysctl` to leave both alone on hosts where they are already
-configured or `/proc/sys` is read-only. Note that these settings are
-net-namespace-wide and are not restored on exit.
+On startup the exporter sets three sysctls: `nf_conntrack_events=1`, without
+which there are no events to export at all; `nf_conntrack_acct=1`, without which
+every counter is zero; and `nf_conntrack_timestamp=1`, without which a flow's
+start and end times are unknown. Failing to enable events is fatal; failing to
+enable accounting or timestamping only warns. Use `--no-sysctl` to leave all
+three alone on hosts where they are already configured or `/proc/sys` is
+read-only. Note that these settings are net-namespace-wide and are not restored
+on exit.
 
-Enabling `nf_conntrack_acct` does not fix up the entries that already exist. The
-accounting counters live in an extension area that is attached when a conntrack
-entry is created, so every flow already tracked when the sysctl was flipped stays
-without one and reports zero for the rest of its life. New entries get counters
-immediately, so the effect fades as the table churns; a long-lived session can
-keep exporting zeros for hours. `conntrack -F` clears it at once, at the cost of
-breaking every established NAT session on the box.
+Enabling `nf_conntrack_acct` or `nf_conntrack_timestamp` does not fix up the
+entries that already exist. Both counters and timestamps live in extension areas
+that are attached when a conntrack entry is created, so every flow already
+tracked when the sysctl was flipped stays without them for the rest of its life:
+it reports zero counters, and its flow times fall back to when the exporter saw
+the event. New entries get both immediately, so the effect fades as the table
+churns; a long-lived session can keep exporting zeros for hours. `conntrack -F`
+clears it at once, at the cost of breaking every established NAT session on the
+box.
 
 ## Run
 
@@ -166,11 +170,14 @@ field table. They are a Cisco NAT Event Logging convention there. Support
 varies by collector and by collector version, which is what the profiles are
 for: pick the largest field set your collector actually decodes.
 
-| Profile | Fields | Record (8B / 4B counters) | Carries |
-|---|---|---|---|
-| `full` | 14 | 58 B / 42 B | Both NAT directions and both counter directions |
-| `nat-source` | 12 | 52 B / 36 B | Source translation only; drops `postNATDestination*` |
-| `flow-only` | 9 | 45 B / 29 B | **No NAT information at all** — pre-NAT five-tuple and counters only |
+| Profile | Fields | IPFIX record (8B / 4B counters) | v9 record (8B / 4B) | Carries |
+|---|---|---|---|---|
+| `full` | 16 | 74 B / 58 B | 66 B / 50 B | Both NAT directions and both counter directions |
+| `nat-source` | 14 | 68 B / 52 B | 60 B / 44 B | Source translation only; drops `postNATDestination*` |
+| `flow-only` | 11 | 61 B / 45 B | 53 B / 37 B | **No NAT information at all** — pre-NAT five-tuple, counters and timestamps only |
+
+The two protocols differ in size only because of the flow timestamps: 8 bytes
+each under IPFIX, 4 each under NetFlow v9.
 
 Rough starting points, worth confirming against your own version: pmacct
 (`nfacctd`) and nfdump 1.7+ handle `full`; ntopng and NEL-aware commercial
@@ -186,8 +193,9 @@ clamp count is reported in the periodic stats line.
 
 ## Record layout
 
-Both protocols carry the same field values in the same order; they differ only in
-how the elements are identified.
+Both protocols carry the same values in the same order. They differ in how the
+elements are identified, and — for the two timestamps alone — in what the value
+actually measures.
 
 | # | Field | IPFIX IE | NetFlow v9 type | Bytes | Profiles |
 |---|---|---|---|---|---|
@@ -205,6 +213,8 @@ how the elements are identified.
 | 12 | `packetDeltaCount` | 2 | 2 `IN_PKTS` | 4 or 8 | all |
 | 13 | reply octets | 1 + PEN 29305 | 23 `OUT_BYTES` | 4 or 8 | all |
 | 14 | reply packets | 2 + PEN 29305 | 24 `OUT_PKTS` | 4 or 8 | all |
+| 15 | flow start | 152 `flowStartMilliseconds` | 22 `FIRST_SWITCHED` | 8 / 4 | all |
+| 16 | flow end | 153 `flowEndMilliseconds` | 21 `LAST_SWITCHED` | 8 / 4 | all |
 
 Fields 7–10 come from the conntrack reply tuple, so SNAT, DNAT and combined
 translations all report the address and port they actually rewrote; a direction
@@ -220,6 +230,29 @@ direction as modified by a middlebox, which is a different quantity.
 Counters come from the conntrack accounting counters, so they are zero on CREATE
 events and hold the flow's totals on DELETE.
 
+Fields 15 and 16 come from the conntrack timestamp extension
+(`nf_conntrack_timestamp`), which records when the kernel first saw the flow and
+when it tore it down. The two protocols carry different quantities here:
+
+- **IPFIX** carries absolute milliseconds since the Unix epoch, which is what
+  `flowStartMilliseconds`/`flowEndMilliseconds` are defined as. Nothing else is
+  needed to interpret them.
+- **NetFlow v9** has no absolute-time element in its field table. `FIRST_SWITCHED`
+  and `LAST_SWITCHED` are milliseconds counted from the same zero as the header's
+  `sysUpTime`, so a collector has to combine them with `sysUpTime` and the
+  header's `unix_secs` to get a wall-clock time. Two consequences follow: the
+  32-bit field wraps after 49.7 days of exporter uptime, and a flow that started
+  before the exporter did — every session that outlives a restart — has no
+  representation at all, so it reports `0`. **Prefer IPFIX if flow times matter.**
+
+A CREATE event has not ended, so it reports the instant it began as both start
+and end. On a DELETE both are the kernel's own timestamps.
+
+Without `nf_conntrack_timestamp` the kernel attaches no timestamp to a conntrack,
+and both fields fall back to when the exporter observed the event. That is later
+than the truth by however long the flow had been running, but it is a real
+instant rather than 1970, so a collector can still place the record.
+
 ## FAQ
 
 **All my counters are zero.** Conntrack accounting is off. The exporter tries to
@@ -229,6 +262,14 @@ causes are `--no-sysctl` in `EXPORTER_OPTS`, `ProtectKernelTunables=yes` in a un
 override, or a read-only `/proc/sys`. If accounting was enabled only recently, see
 the note in [Requirements](#requirements): entries created before that never get
 counters.
+
+**My flow timestamps are all "now", or every `FIRST_SWITCHED` is 0.** Conntrack
+timestamping is off, so the records fall back to the observation time — look for
+`conntrack timestamping unavailable` in the log. Same causes as zero counters
+above, and the same catch: entries created before `nf_conntrack_timestamp=1` took
+effect never get a timestamp. Under NetFlow v9 a `FIRST_SWITCHED` of `0` has a
+second, unrelated cause: the flow genuinely started before the exporter did, and
+v9 cannot express that. IPFIX reports the true start in both cases.
 
 **Half my flows are zero and the other half are not.** That is expected. The
 exporter subscribes to both the conntrack CREATE and DELETE event groups. A CREATE
@@ -251,7 +292,8 @@ direction is carried as plain `OUT_BYTES`/`OUT_PKTS`. See
 
 **The post-NAT destination is identical to the destination — can I drop it?** On
 a box that only does source NAT, yes: that is what `--profile nat-source` is for.
-It drops fields 9 and 10 and leaves the rest, 52 B per record instead of 58. Those
+It drops fields 9 and 10 and leaves the rest, 68 B per IPFIX record instead of 74.
+Those
 two fields come from the conntrack reply tuple's *source*, and nothing rewrites the
 destination under plain SNAT or masquerade, so they repeat fields 4 and 6 exactly.
 They stop repeating as soon as anything translates the destination — a `DNAT` port
