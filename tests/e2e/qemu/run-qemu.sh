@@ -187,20 +187,21 @@ main() {
     log "package: ${deb##*/}"
     log "kernel:  $KERNEL"
 
-    # Rebuild when asked, when there is no image, or when anything baked into
-    # the image — the package or the harness — is newer than the image itself.
-    local -a sources=(
-        "$deb"
-        "$HERE/mkrootfs.sh" "$HERE/vm_smoke.py" "$HERE/run.sh" "$HERE/smoke.service"
-        "$ROOT/tests/e2e/flowdecode.py" "$ROOT/tests/e2e/natflow.py"
+    # DEB can select an older package. Timestamps alone cannot tell which
+    # binary, harness and kernel module tree went into a cached image.
+    local inputs manifest="$WORK/rootfs.inputs"
+    inputs=$(
+        printf '%s\n' "$KVER" "$MODULES" "$BUILDER_IMAGE"
+        sha256sum -- "$deb" "$HERE/mkrootfs.sh" "$HERE/vm_smoke.py" \
+            "$HERE/run.sh" "$HERE/smoke.service" \
+            "$ROOT/tests/e2e/flowdecode.py" "$ROOT/tests/e2e/natflow.py"
     )
-    local stale=0
-    for source in "${sources[@]}"; do
-        [[ "$source" -nt "$IMAGE" ]] && stale=1
-    done
 
-    if (( rebuild )) || [[ ! -f "$IMAGE" ]] || (( stale )); then
+    if (( rebuild )) || [[ ! -s "$IMAGE" || ! -f "$manifest" || "$(<"$manifest")" != "$inputs" ]]; then
+        # A failed rebuild can leave a partial image behind.
+        : >"$manifest"
         build_image "$deb"
+        printf '%s\n' "$inputs" >"$manifest"
     else
         log "reusing $IMAGE (pass --rebuild to rebuild it)"
     fi
