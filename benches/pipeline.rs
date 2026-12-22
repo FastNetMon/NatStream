@@ -24,9 +24,9 @@ use natstream::export::{Encoder, template};
 use natstream::netlink::constants::{
     CTA_COUNTERS_BYTES, CTA_COUNTERS_ORIG, CTA_COUNTERS_PACKETS, CTA_COUNTERS_REPLY, CTA_IP_V4_DST,
     CTA_IP_V4_SRC, CTA_PROTO_DST_PORT, CTA_PROTO_NUM, CTA_PROTO_SRC_PORT, CTA_STATUS,
-    CTA_TIMESTAMP, CTA_TIMESTAMP_START, CTA_TIMESTAMP_STOP, CTA_TUPLE_IP, CTA_TUPLE_ORIG,
-    CTA_TUPLE_PROTO, CTA_TUPLE_REPLY, IPCTNL_MSG_CT_DELETE, IPCTNL_MSG_CT_NEW, IPS_SRC_NAT,
-    NFNL_SUBSYS_CTNETLINK, NFPROTO_IPV4, NLA_ALIGNTO, NLA_HDRLEN, NLMSG_HDRLEN,
+    CTA_TIMESTAMP, CTA_TIMESTAMP_EVENT, CTA_TIMESTAMP_START, CTA_TIMESTAMP_STOP, CTA_TUPLE_IP,
+    CTA_TUPLE_ORIG, CTA_TUPLE_PROTO, CTA_TUPLE_REPLY, IPCTNL_MSG_CT_DELETE, IPCTNL_MSG_CT_NEW,
+    IPS_SRC_NAT, NFNL_SUBSYS_CTNETLINK, NFPROTO_IPV4, NLA_ALIGNTO, NLA_HDRLEN, NLMSG_HDRLEN,
 };
 use natstream::netlink::parse_conntrack_messages;
 
@@ -82,16 +82,14 @@ fn nat_event(index: u32, msg_type: u8) -> Vec<u8> {
         attrs.push(counters(CTA_COUNTERS_ORIG, 12, 4_096));
         attrs.push(counters(CTA_COUNTERS_REPLY, 9, 60_000));
     }
-    // The timestamp extension rides along on every event once
-    // nf_conntrack_timestamp is on, with a zero stop until teardown.
-    attrs.push(timestamp(
-        1_700_000_000_000_000_000 + u64::from(index),
-        if counted {
-            1_700_000_030_000_000_000 + u64::from(index)
-        } else {
-            0
-        },
-    ));
+    // Linux can include the event time on NEW and the lifetime on DELETE.
+    let start = 1_700_000_000_000_000_000u64 + u64::from(index);
+    let stop = start + 30_000_000_000;
+    if counted {
+        attrs.push(timestamp(start, stop));
+    }
+    let event_time = if counted { stop } else { start };
+    attrs.push(attr(CTA_TIMESTAMP_EVENT, &event_time.to_be_bytes()));
     ct_event(msg_type, NFPROTO_IPV4, &attrs)
 }
 
@@ -156,6 +154,7 @@ fn sample_event() -> ConntrackEvent {
         orig_packets: 12,
         reply_bytes: 60_000,
         reply_packets: 9,
+        event_time_ns: Some(1_700_000_030_000_000_000),
         flow_start_ns: Some(1_700_000_000_000_000_000),
         flow_end_ns: Some(1_700_000_030_000_000_000),
     }

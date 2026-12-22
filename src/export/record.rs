@@ -9,7 +9,7 @@
 
 use std::time::Duration;
 
-use crate::event::ConntrackEvent;
+use crate::event::{ConntrackEvent, NatEventType};
 
 use super::template::{FieldSource, ResolvedField};
 
@@ -67,21 +67,26 @@ impl TimeBase {
         timestamp_ns / 1_000_000
     }
 
-    /// When the flow started, falling back to the observation time when
-    /// `nf_conntrack_timestamp` is off and the kernel reported nothing.
+    /// NEW can carry only the event timestamp. If DELETE lacks the start,
+    /// use the stop as both endpoints to avoid a negative duration.
     fn start_of(self, event: &ConntrackEvent) -> u64 {
-        self.encode(event.flow_start_ns.unwrap_or(self.observed_ns))
+        self.encode(
+            event
+                .flow_start_ns
+                .or(event.flow_end_ns)
+                .or(event.event_time_ns)
+                .unwrap_or(self.observed_ns),
+        )
     }
 
     /// When the flow ended. A CREATE has not ended, so it reports the instant
     /// it began — a zero-length flow, which is what a session-create record is.
     fn end_of(self, event: &ConntrackEvent) -> u64 {
-        self.encode(
-            event
-                .flow_end_ns
-                .or(event.flow_start_ns)
-                .unwrap_or(self.observed_ns),
-        )
+        let fallback = match event.nat_event {
+            NatEventType::Create => event.flow_start_ns.or(event.event_time_ns),
+            NatEventType::Delete => event.event_time_ns,
+        };
+        self.encode(event.flow_end_ns.or(fallback).unwrap_or(self.observed_ns))
     }
 }
 
@@ -180,7 +185,6 @@ pub fn write_record(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::NatEventType;
     use crate::export::elements::{
         DEFAULT_TEMPLATE_ID, NAT44_SESSION_CREATE, NAT44_SESSION_DELETE,
     };
@@ -333,6 +337,23 @@ mod tests {
     }
 
     // ---- Flow timestamps ----
+
+    #[test]
+    fn kernel_notification_time_precedes_the_local_fallback() {
+        let time = time_base(Protocol::Ipfix);
+        let mut ev = event();
+        ev.flow_start_ns = None;
+        ev.flow_end_ns = None;
+        ev.event_time_ns = Some(FIXTURE_START_NS);
+        assert_eq!(time.start_of(&ev), FIXTURE_START_MS);
+        assert_eq!(time.end_of(&ev), FIXTURE_START_MS);
+
+        ev.nat_event = NatEventType::Delete;
+        ev.flow_start_ns = Some(FIXTURE_START_NS);
+        ev.event_time_ns = Some(FIXTURE_END_NS);
+        assert_eq!(time.start_of(&ev), FIXTURE_START_MS);
+        assert_eq!(time.end_of(&ev), FIXTURE_END_MS);
+    }
 
     #[test]
     fn netflow9_rounds_only_after_mapping_wall_time_to_uptime() {

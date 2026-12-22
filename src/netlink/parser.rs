@@ -9,10 +9,10 @@ use super::constants::NFPROTO_IPV6;
 use super::constants::{
     CTA_COUNTERS_BYTES, CTA_COUNTERS_ORIG, CTA_COUNTERS_PACKETS, CTA_COUNTERS_REPLY, CTA_IP_V4_DST,
     CTA_IP_V4_SRC, CTA_PROTO_DST_PORT, CTA_PROTO_NUM, CTA_PROTO_SRC_PORT, CTA_STATUS,
-    CTA_TIMESTAMP, CTA_TIMESTAMP_START, CTA_TIMESTAMP_STOP, CTA_TUPLE_IP, CTA_TUPLE_ORIG,
-    CTA_TUPLE_PROTO, CTA_TUPLE_REPLY, IPCTNL_MSG_CT_DELETE, IPCTNL_MSG_CT_NEW, IPS_NAT_MASK,
-    NFGENMSG_LEN, NFNL_SUBSYS_CTNETLINK, NFPROTO_IPV4, NLA_ALIGNTO, NLA_HDRLEN, NLA_TYPE_MASK,
-    NLMSG_HDRLEN, NLMSG_MIN_TYPE,
+    CTA_TIMESTAMP, CTA_TIMESTAMP_EVENT, CTA_TIMESTAMP_START, CTA_TIMESTAMP_STOP, CTA_TUPLE_IP,
+    CTA_TUPLE_ORIG, CTA_TUPLE_PROTO, CTA_TUPLE_REPLY, IPCTNL_MSG_CT_DELETE, IPCTNL_MSG_CT_NEW,
+    IPS_NAT_MASK, NFGENMSG_LEN, NFNL_SUBSYS_CTNETLINK, NFPROTO_IPV4, NLA_ALIGNTO, NLA_HDRLEN,
+    NLA_TYPE_MASK, NLMSG_HDRLEN, NLMSG_MIN_TYPE,
 };
 
 /// Parse all conntrack messages from a netlink recv buffer.
@@ -90,6 +90,7 @@ fn parse_nla_tree(nat_event: NatEventType, data: &[u8]) -> Option<ConntrackEvent
     let mut orig_packets: u64 = 0;
     let mut reply_bytes: u64 = 0;
     let mut reply_packets: u64 = 0;
+    let mut event_time_ns = None;
     let mut flow_start_ns: Option<u64> = None;
     let mut flow_end_ns: Option<u64> = None;
     let mut has_status = false;
@@ -149,6 +150,9 @@ fn parse_nla_tree(nat_event: NatEventType, data: &[u8]) -> Option<ConntrackEvent
             CTA_TIMESTAMP => {
                 parse_timestamp(payload, &mut flow_start_ns, &mut flow_end_ns);
             }
+            CTA_TIMESTAMP_EVENT if payload.len() == 8 => {
+                event_time_ns = Some(read_u64_be(payload)).filter(|ns| *ns != 0);
+            }
             _ => {}
         }
 
@@ -176,6 +180,7 @@ fn parse_nla_tree(nat_event: NatEventType, data: &[u8]) -> Option<ConntrackEvent
         orig_packets,
         reply_bytes,
         reply_packets,
+        event_time_ns,
         flow_start_ns,
         flow_end_ns,
     })
@@ -450,8 +455,41 @@ mod tests {
     fn an_event_without_the_extension_reports_no_flow_times() {
         let events = parse(&snat_event());
         assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_time_ns, None);
         assert_eq!(events[0].flow_start_ns, None);
         assert_eq!(events[0].flow_end_ns, None);
+    }
+
+    #[test]
+    fn notification_time_is_independent_of_the_conntrack_lifetime() {
+        let now = 1_700_000_000_123_456_789u64;
+        for (payload, expected) in [
+            (now.to_be_bytes().to_vec(), Some(now)),
+            (vec![0; 8], None),
+            (vec![1; 4], None),
+        ] {
+            let msg = ct_event(
+                IPCTNL_MSG_CT_NEW,
+                NFPROTO_IPV4,
+                &[
+                    tuple(CTA_TUPLE_ORIG, [10, 0, 0, 1], [10, 0, 0, 2], 6, 1000, 80),
+                    tuple(
+                        CTA_TUPLE_REPLY,
+                        [10, 0, 0, 2],
+                        [203, 0, 113, 9],
+                        6,
+                        80,
+                        2000,
+                    ),
+                    attr(CTA_STATUS, &IPS_SRC_NAT.to_be_bytes()),
+                    attr(27, &payload),
+                ],
+            );
+            let events = parse(&msg);
+            assert_eq!(events[0].event_time_ns, expected);
+            assert_eq!(events[0].flow_start_ns, None);
+            assert_eq!(events[0].flow_end_ns, None);
+        }
     }
 
     /// A conntrack that has not been torn down carries a zero stop, which is

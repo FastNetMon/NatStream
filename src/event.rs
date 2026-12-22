@@ -45,12 +45,15 @@ pub struct ConntrackEvent {
     pub orig_packets: u64,
     pub reply_bytes: u64,
     pub reply_packets: u64,
+    /// Kernel time of the individual notification, in Unix nanoseconds.
+    /// Newer kernels can send this even when the lifetime fields are absent.
+    pub event_time_ns: Option<u64>,
     /// When the kernel first saw this flow, in nanoseconds since the Unix
     /// epoch. `None` unless `nf_conntrack_timestamp` is enabled, since the
     /// timestamp extension is not attached to a conntrack without it.
     pub flow_start_ns: Option<u64>,
     /// When the kernel tore the flow down, on the same clock. `None` on a
-    /// CREATE, which has not ended yet, and whenever `flow_start_ns` is.
+    /// CREATE, which has not ended yet.
     pub flow_end_ns: Option<u64>,
 }
 

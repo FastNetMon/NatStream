@@ -24,6 +24,7 @@ pub(crate) fn event(protocol: u8) -> ConntrackEvent {
         orig_packets: 7,
         reply_bytes: 900,
         reply_packets: 9,
+        event_time_ns: None,
         flow_start_ns: Some(FIXTURE_START_NS),
         flow_end_ns: Some(FIXTURE_END_NS),
     }

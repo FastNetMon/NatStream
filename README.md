@@ -94,9 +94,9 @@ on exit.
 Enabling `nf_conntrack_acct` or `nf_conntrack_timestamp` does not fix up the
 entries that already exist. Both counters and timestamps live in extension areas
 that are attached when a conntrack entry is created, so every flow already
-tracked when the sysctl was flipped stays without them for the rest of its life:
-it reports zero counters, and its flow times fall back to when the exporter saw
-the event. New entries get both immediately, so the effect fades as the table
+tracked when the sysctl was flipped stays without them for the rest of its life.
+It reports zero counters and falls back to the event time for missing flow
+times. New entries get both immediately, so the effect fades as the table
 churns; a long-lived session can keep exporting zeros for hours. `conntrack -F`
 clears it at once, at the cost of breaking every established NAT session on the
 box.
@@ -245,13 +245,15 @@ when it tore it down. The two protocols carry different quantities here:
   before the exporter did — every session that outlives a restart — has no
   representation at all, so it reports `0`. **Prefer IPFIX if flow times matter.**
 
-A CREATE event has not ended, so it reports the instant it began as both start
-and end. On a DELETE both are the kernel's own timestamps.
+A CREATE event reports the same instant for start and end. Linux can send a
+notification timestamp (`CTA_TIMESTAMP_EVENT`) without a lifetime on CREATE.
+On DELETE the exporter prefers the kernel's start and stop timestamps.
+The stop time measures conntrack teardown. It can lag the last packet by the
+idle timeout, so treat both protocols' end fields as estimates of last activity.
 
-Without `nf_conntrack_timestamp` the kernel attaches no timestamp to a conntrack,
-and both fields fall back to when the exporter observed the event. That is later
-than the truth by however long the flow had been running, but it is a real
-instant rather than 1970, so a collector can still place the record.
+When lifetime timestamps are absent, NatStream uses the kernel notification
+time if available, then the time it observed the individual event. For a
+DELETE with no lifetime this loses the session duration.
 
 ## FAQ
 

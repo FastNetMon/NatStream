@@ -39,6 +39,8 @@ pub const CTA_STATUS: u16 = 3;
 pub const CTA_COUNTERS_ORIG: u16 = 9;
 pub const CTA_COUNTERS_REPLY: u16 = 10;
 pub const CTA_TIMESTAMP: u16 = 20;
+/// Timestamp of this notification, a top-level big-endian nanosecond count.
+pub const CTA_TIMESTAMP_EVENT: u16 = 27;
 
 // Conntrack tuple attribute types
 pub const CTA_TUPLE_IP: u16 = 1;
