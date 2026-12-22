@@ -7,9 +7,11 @@
 //! is a flow timestamp, which v9 measures against its own sysUpTime; see
 //! [`TimeBase`].
 
+use std::time::Duration;
+
 use crate::event::ConntrackEvent;
 
-use super::template::{FieldSource, Protocol, ResolvedField};
+use super::template::{FieldSource, ResolvedField};
 
 /// A field's value, before it is written at the width the template advertises.
 enum Value {
@@ -32,35 +34,37 @@ pub struct TimeBase {
     /// Wall clock when the exporter last looked, in nanoseconds since the
     /// epoch. Stands in for a flow timestamp the kernel did not report.
     pub observed_ns: u64,
-    /// Epoch milliseconds at the exporter's sysUpTime zero.
-    pub uptime_zero_ms: u64,
-    /// v9 counts from `uptime_zero_ms`, IPFIX from the epoch.
-    pub relative: bool,
+    /// Monotonic time since the exporter started, sampled at observation.
+    /// Only v9 needs to translate wall time into uptime.
+    uptime_ns: Option<u64>,
 }
 
 impl TimeBase {
-    pub fn new(protocol: Protocol, observed_ns: u64, uptime_zero_ms: u64) -> Self {
-        TimeBase {
+    pub fn ipfix(observed_ns: u64) -> Self {
+        Self {
             observed_ns,
-            uptime_zero_ms,
-            relative: protocol.flow_time_is_uptime_relative(),
+            uptime_ns: None,
+        }
+    }
+
+    pub fn netflow9(observed_ns: u64, uptime: Duration) -> Self {
+        Self {
+            observed_ns,
+            uptime_ns: Some(u64::try_from(uptime.as_nanos()).unwrap_or(u64::MAX)),
         }
     }
 
     /// An epoch-nanosecond instant, in the units the protocol's timestamp
     /// element carries.
     fn encode(self, ns: u64) -> u64 {
-        let ms = ns / 1_000_000;
-        if self.relative {
-            // A flow that began before this exporter did has no representation
-            // in an uptime-relative field, so it reports the earliest instant
-            // the field can express rather than wrapping to a huge uptime.
-            // Every DELETE for a session that outlived a restart lands here,
-            // which is one reason to prefer IPFIX.
-            ms.saturating_sub(self.uptime_zero_ms)
-        } else {
-            ms
-        }
+        // Subtract before rounding. Truncating two wall timestamps separately
+        // can place a record 1 ms beyond the header's monotonic sysUpTime.
+        // Clamp future wall times to now and pre-restart flows to uptime zero.
+        let timestamp_ns = match self.uptime_ns {
+            Some(uptime) => uptime.saturating_sub(self.observed_ns.saturating_sub(ns)),
+            None => ns,
+        };
+        timestamp_ns / 1_000_000
     }
 
     /// When the flow started, falling back to the observation time when
@@ -202,7 +206,13 @@ mod tests {
     }
 
     fn time_base(protocol: Protocol) -> TimeBase {
-        TimeBase::new(protocol, OBSERVED_NS, UPTIME_ZERO_MS)
+        match protocol {
+            Protocol::Ipfix => TimeBase::ipfix(OBSERVED_NS),
+            Protocol::Netflow9 => TimeBase::netflow9(
+                OBSERVED_NS,
+                Duration::from_nanos(OBSERVED_NS - UPTIME_ZERO_MS * 1_000_000),
+            ),
+        }
     }
 
     /// Encode one record on its own, returning the bytes and the clamp count.
@@ -323,6 +333,17 @@ mod tests {
     }
 
     // ---- Flow timestamps ----
+
+    #[test]
+    fn netflow9_rounds_only_after_mapping_wall_time_to_uptime() {
+        // Start at 0.9 ms, observe at 21.1 ms. The exporter is 20.2 ms old.
+        let time = TimeBase::netflow9(21_100_000, Duration::from_micros(20_200));
+        assert_eq!(time.encode(21_100_000), 20);
+        assert_eq!(time.encode(21_000_000), 20);
+        assert_eq!(time.encode(20_899_999), 19);
+        assert_eq!(time.encode(30_000_000), 20, "future clock reading");
+        assert_eq!(time.encode(500_000), 0, "before exporter startup");
+    }
 
     /// Without `nf_conntrack_timestamp` the kernel reports nothing, and a
     /// record has to say something: when the exporter saw the event. That is

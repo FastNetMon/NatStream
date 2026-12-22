@@ -259,12 +259,6 @@ impl Protocol {
         }
     }
 
-    /// Whether flow timestamps count from the exporter's sysUpTime zero rather
-    /// than from the Unix epoch. That is v9's encoding; IPFIX is absolute.
-    pub const fn flow_time_is_uptime_relative(self) -> bool {
-        matches!(self, Protocol::Netflow9)
-    }
-
     /// Byte boundary that sets are padded to, if the protocol asks for it.
     pub const fn set_alignment(self) -> usize {
         match self {

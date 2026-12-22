@@ -47,12 +47,6 @@ pub struct Encoder {
     saturated_counters: u64,
     /// Reference point for `NetFlow` v9's sysUpTime.
     started: Instant,
-    /// Wall clock at `started`, in epoch milliseconds. v9 flow timestamps count
-    /// from the same zero as sysUpTime, and the kernel reports a flow's times
-    /// against the epoch, so converting between the two needs this. A step in
-    /// the wall clock therefore skews v9 flow times against a sysUpTime taken
-    /// from the monotonic one; IPFIX, being absolute, is unaffected.
-    uptime_zero_ms: u64,
 }
 
 /// Time since the Unix epoch, or zero if the clock is set before it.
@@ -70,11 +64,6 @@ fn epoch_now_ns() -> u64 {
 
 impl Encoder {
     pub fn new(observation_domain_id: u32, template: Template) -> Self {
-        // Taken together so that sysUpTime zero and its wall-clock equivalent
-        // name the same instant.
-        let started = Instant::now();
-        let now = epoch_now();
-
         Encoder {
             buf: [0u8; MAX_MSG_SIZE],
             offset: 0,
@@ -86,15 +75,18 @@ impl Encoder {
             observation_domain_id,
             template,
             saturated_counters: 0,
-            started,
-            uptime_zero_ms: u64::try_from(now.as_millis()).unwrap_or(u64::MAX),
+            started: Instant::now(),
         }
     }
 
     /// A message can collect events across many receives. A missing timestamp
     /// must reflect when this event was observed, even in a partly full message.
     fn time_base(&self) -> TimeBase {
-        TimeBase::new(self.protocol(), epoch_now_ns(), self.uptime_zero_ms)
+        let observed_ns = epoch_now_ns();
+        match self.protocol() {
+            Protocol::Ipfix => TimeBase::ipfix(observed_ns),
+            Protocol::Netflow9 => TimeBase::netflow9(observed_ns, self.started.elapsed()),
+        }
     }
 
     fn protocol(&self) -> Protocol {
