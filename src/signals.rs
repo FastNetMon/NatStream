@@ -1,6 +1,6 @@
 //! Synchronous signal delivery via `signalfd`.
 //!
-//! The signals we care about are blocked process-wide and consumed through a
+//! The single-threaded daemon blocks selected signals and consumes them through a
 //! file descriptor, so the event loops wait for them with `poll()` alongside
 //! their other descriptors instead of relying on syscalls returning `EINTR`.
 //!
@@ -13,34 +13,47 @@
 use std::io;
 use std::mem;
 use std::os::unix::io::RawFd;
-use std::ptr;
 
 pub struct SignalFd {
     fd: RawFd,
 }
 
+fn set_mask(how: libc::c_int, mask: &libc::sigset_t) -> io::Result<libc::sigset_t> {
+    let mut previous = unsafe { mem::zeroed() };
+    // pthread_sigmask returns the error number directly. errno may be stale.
+    let code = unsafe { libc::pthread_sigmask(how, mask, &raw mut previous) };
+    if code != 0 {
+        return Err(io::Error::from_raw_os_error(code));
+    }
+    Ok(previous)
+}
+
 impl SignalFd {
-    /// Block `signals` for the calling process and return a descriptor that
+    /// Block `signals` for the calling thread and return a descriptor that
     /// becomes readable when one of them is delivered.
     /// # Errors
     ///
-    /// If the signal mask cannot be applied, or the descriptor not created.
+    /// If a signal is invalid, the mask cannot be applied, or the descriptor
+    /// cannot be created. Failure leaves the calling thread's mask intact.
     pub fn new(signals: &[libc::c_int]) -> io::Result<Self> {
         let mut mask: libc::sigset_t = unsafe { mem::zeroed() };
         unsafe { libc::sigemptyset(&raw mut mask) };
         for &sig in signals {
-            unsafe { libc::sigaddset(&raw mut mask, sig) };
+            if matches!(sig, libc::SIGKILL | libc::SIGSTOP) {
+                return Err(io::Error::from_raw_os_error(libc::EINVAL));
+            }
+            if unsafe { libc::sigaddset(&raw mut mask, sig) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
         }
 
-        if unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &raw const mask, ptr::null_mut()) } != 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-
+        let previous = set_mask(libc::SIG_BLOCK, &mask)?;
         let fd =
             unsafe { libc::signalfd(-1, &raw const mask, libc::SFD_CLOEXEC | libc::SFD_NONBLOCK) };
         if fd < 0 {
-            return Err(io::Error::last_os_error());
+            let err = io::Error::last_os_error();
+            set_mask(libc::SIG_SETMASK, &previous)?;
+            return Err(err);
         }
 
         Ok(SignalFd { fd })
@@ -110,9 +123,7 @@ impl Drop for SignalFd {
 pub fn unblock_all() -> io::Result<()> {
     let mut mask: libc::sigset_t = unsafe { mem::zeroed() };
     unsafe { libc::sigemptyset(&raw mut mask) };
-    if unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &raw const mask, ptr::null_mut()) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
+    set_mask(libc::SIG_SETMASK, &mask)?;
     Ok(())
 }
 
@@ -143,6 +154,7 @@ pub(crate) fn signal_ready(events: libc::c_short) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ptr;
     use std::time::{Duration, Instant};
 
     /// The signal mask is per-thread and every test runs on its own thread, so
@@ -163,6 +175,22 @@ mod tests {
             0
         );
         (unsafe { libc::sigismember(&raw const mask, sig) }) == 1
+    }
+
+    #[test]
+    fn invalid_signals_leave_the_mask_unchanged() {
+        for invalid in [0, -1, libc::SIGKILL, libc::SIGSTOP] {
+            let error = SignalFd::new(&[libc::SIGUSR1, invalid]).err().unwrap();
+            assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
+            assert!(!is_blocked(libc::SIGUSR1));
+        }
+    }
+
+    #[test]
+    fn a_bad_mask_operation_reports_the_pthread_error_code() {
+        let mask = unsafe { mem::zeroed() };
+        let error = set_mask(-1, &mask).err().unwrap();
+        assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
     }
 
     /// Blocking is the whole point: an unblocked signal would run its default
