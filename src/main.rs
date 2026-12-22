@@ -450,6 +450,18 @@ fn bind_address(collector: SocketAddr) -> SocketAddr {
     }
 }
 
+/// An IPv4-mapped address and its native IPv4 spelling reach the same UDP
+/// endpoint on Linux. Keep the scope and flow info of native IPv6 addresses.
+fn collector_endpoint(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V4(_) => addr,
+        SocketAddr::V6(v6) => v6
+            .ip()
+            .to_ipv4_mapped()
+            .map_or(addr, |ip| SocketAddr::from((ip, v6.port()))),
+    }
+}
+
 /// Open a socket per collector, skipping any address already in the list: the
 /// same datagram sent twice to one collector is duplicated flow data, not
 /// redundancy.
@@ -459,7 +471,7 @@ fn bind_address(collector: SocketAddr) -> SocketAddr {
 /// they configured never received anything.
 fn open_collectors(addrs: &[SocketAddr], send_buf: usize) -> Result<Vec<Collector>> {
     let mut collectors: Vec<Collector> = Vec::with_capacity(addrs.len());
-    for &addr in addrs {
+    for addr in addrs.iter().copied().map(collector_endpoint) {
         if collectors.iter().any(|existing| existing.addr == addr) {
             warn!("Collector {addr} given more than once; exporting to it once");
             continue;
@@ -1126,12 +1138,25 @@ mod tests {
     /// Exporting to the same collector twice would show up there as every flow
     /// counted twice, which is worse than the typo that caused it.
     #[test]
+    fn mapped_collectors_use_ipv4_without_losing_native_ipv6_scope() {
+        let mapped: SocketAddr = "[::ffff:127.0.0.1]:4739".parse().unwrap();
+        assert_eq!(
+            collector_endpoint(mapped),
+            "127.0.0.1:4739".parse().unwrap()
+        );
+        for addr in ["[::1]:4739", "[fe80::1%3]:2055"] {
+            let addr = addr.parse().unwrap();
+            assert_eq!(collector_endpoint(addr), addr);
+        }
+    }
+
+    #[test]
     fn a_collector_named_twice_is_exported_to_once() {
         let first: SocketAddr = "127.0.0.1:4739".parse().unwrap();
         let second: SocketAddr = "127.0.0.1:2055".parse().unwrap();
-
-        let collectors =
-            open_collectors(&[first, second, first], DEFAULT_SEND_BUF_SIZE).expect("loopback");
+        let mapped = "[::ffff:127.0.0.1]:4739".parse().unwrap();
+        let collectors = open_collectors(&[mapped, second, first, second], DEFAULT_SEND_BUF_SIZE)
+            .expect("loopback");
 
         assert_eq!(
             collectors.iter().map(|c| c.addr).collect::<Vec<_>>(),
