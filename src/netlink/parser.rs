@@ -79,8 +79,21 @@ where
     }
 }
 
+/// Consume one aligned attribute from a nonempty sequence. A broken header
+/// or length invalidates the enclosing event, including at nested levels.
+#[inline]
+fn next_attr<'a>(data: &mut &'a [u8]) -> Option<(u16, &'a [u8])> {
+    let header = data.get(..NLA_HDRLEN)?;
+    let len = usize::from(read_u16(header));
+    let kind = read_u16(&header[2..]) & NLA_TYPE_MASK;
+    let payload = data.get(NLA_HDRLEN..len)?;
+    // Padding after the final payload need not be included in its parent.
+    *data = data.get(nla_align(len)..).unwrap_or_default();
+    Some((kind, payload))
+}
+
 /// Parse the NLA attribute tree within a single conntrack message.
-fn parse_nla_tree(nat_event: NatEventType, data: &[u8]) -> Option<ConntrackEvent> {
+fn parse_nla_tree(nat_event: NatEventType, mut data: &[u8]) -> Option<ConntrackEvent> {
     let mut src_ip = Ipv4Addr::UNSPECIFIED;
     let mut dst_ip = Ipv4Addr::UNSPECIFIED;
     let mut protocol: u8 = 0;
@@ -100,17 +113,8 @@ fn parse_nla_tree(nat_event: NatEventType, data: &[u8]) -> Option<ConntrackEvent
     let mut flow_end_ns: Option<u64> = None;
     let mut has_status = false;
 
-    let mut offset = 0;
-    while offset + NLA_HDRLEN <= data.len() {
-        let nla_len = read_u16(&data[offset..]) as usize;
-        let nla_type = read_u16(&data[offset + 2..]) & NLA_TYPE_MASK;
-
-        if nla_len < NLA_HDRLEN || offset + nla_len > data.len() {
-            break;
-        }
-
-        let payload = &data[offset + NLA_HDRLEN..offset + nla_len];
-
+    while !data.is_empty() {
+        let (nla_type, payload) = next_attr(&mut data)?;
         match nla_type {
             CTA_TUPLE_ORIG => {
                 parse_tuple(
@@ -120,7 +124,7 @@ fn parse_nla_tree(nat_event: NatEventType, data: &[u8]) -> Option<ConntrackEvent
                     &mut protocol,
                     &mut src_port,
                     &mut dst_port,
-                );
+                )?;
             }
             CTA_TUPLE_REPLY => {
                 // The reply tuple is the original tuple with both translations
@@ -138,7 +142,7 @@ fn parse_nla_tree(nat_event: NatEventType, data: &[u8]) -> Option<ConntrackEvent
                     &mut repeated_proto,
                     &mut post_nat_dst_port,
                     &mut post_nat_src_port,
-                );
+                )?;
             }
             CTA_STATUS => {
                 if payload.len() >= 4 {
@@ -147,21 +151,19 @@ fn parse_nla_tree(nat_event: NatEventType, data: &[u8]) -> Option<ConntrackEvent
                 }
             }
             CTA_COUNTERS_ORIG => {
-                parse_counters(payload, &mut orig_bytes, &mut orig_packets);
+                parse_counters(payload, &mut orig_bytes, &mut orig_packets)?;
             }
             CTA_COUNTERS_REPLY => {
-                parse_counters(payload, &mut reply_bytes, &mut reply_packets);
+                parse_counters(payload, &mut reply_bytes, &mut reply_packets)?;
             }
             CTA_TIMESTAMP => {
-                parse_timestamp(payload, &mut flow_start_ns, &mut flow_end_ns);
+                parse_timestamp(payload, &mut flow_start_ns, &mut flow_end_ns)?;
             }
             CTA_TIMESTAMP_EVENT if payload.len() == 8 => {
                 event_time_ns = Some(read_u64_be(payload)).filter(|ns| *ns != 0);
             }
             _ => {}
         }
-
-        offset = nla_align(offset + nla_len);
     }
 
     // Filter: must have status with NAT bits set
@@ -193,51 +195,32 @@ fn parse_nla_tree(nat_event: NatEventType, data: &[u8]) -> Option<ConntrackEvent
 
 /// Parse a `CTA_TUPLE` (ORIG or REPLY) nested attribute.
 fn parse_tuple(
-    data: &[u8],
+    mut data: &[u8],
     src_ip: &mut Ipv4Addr,
     dst_ip: &mut Ipv4Addr,
     protocol: &mut u8,
     src_port: &mut u16,
     dst_port: &mut u16,
-) {
-    let mut offset = 0;
-    while offset + NLA_HDRLEN <= data.len() {
-        let nla_len = read_u16(&data[offset..]) as usize;
-        let nla_type = read_u16(&data[offset + 2..]) & NLA_TYPE_MASK;
-
-        if nla_len < NLA_HDRLEN || offset + nla_len > data.len() {
-            break;
-        }
-
-        let payload = &data[offset + NLA_HDRLEN..offset + nla_len];
-
+) -> Option<()> {
+    while !data.is_empty() {
+        let (nla_type, payload) = next_attr(&mut data)?;
         match nla_type {
             CTA_TUPLE_IP => {
-                parse_tuple_ip(payload, src_ip, dst_ip);
+                parse_tuple_ip(payload, src_ip, dst_ip)?;
             }
             CTA_TUPLE_PROTO => {
-                parse_tuple_proto(payload, protocol, src_port, dst_port);
+                parse_tuple_proto(payload, protocol, src_port, dst_port)?;
             }
             _ => {}
         }
-
-        offset = nla_align(offset + nla_len);
     }
+    Some(())
 }
 
 /// Parse `CTA_TUPLE_IP` nested attributes.
-fn parse_tuple_ip(data: &[u8], src_ip: &mut Ipv4Addr, dst_ip: &mut Ipv4Addr) {
-    let mut offset = 0;
-    while offset + NLA_HDRLEN <= data.len() {
-        let nla_len = read_u16(&data[offset..]) as usize;
-        let nla_type = read_u16(&data[offset + 2..]) & NLA_TYPE_MASK;
-
-        if nla_len < NLA_HDRLEN || offset + nla_len > data.len() {
-            break;
-        }
-
-        let payload = &data[offset + NLA_HDRLEN..offset + nla_len];
-
+fn parse_tuple_ip(mut data: &[u8], src_ip: &mut Ipv4Addr, dst_ip: &mut Ipv4Addr) -> Option<()> {
+    while !data.is_empty() {
+        let (nla_type, payload) = next_attr(&mut data)?;
         match nla_type {
             CTA_IP_V4_SRC if payload.len() >= 4 => {
                 *src_ip = Ipv4Addr::new(payload[0], payload[1], payload[2], payload[3]);
@@ -247,56 +230,40 @@ fn parse_tuple_ip(data: &[u8], src_ip: &mut Ipv4Addr, dst_ip: &mut Ipv4Addr) {
             }
             _ => {}
         }
-
-        offset = nla_align(offset + nla_len);
     }
+    Some(())
 }
 
 /// Parse `CTA_TUPLE_PROTO` nested attributes.
-fn parse_tuple_proto(data: &[u8], protocol: &mut u8, src_port: &mut u16, dst_port: &mut u16) {
-    let mut offset = 0;
-    while offset + NLA_HDRLEN <= data.len() {
-        let nla_len = read_u16(&data[offset..]) as usize;
-        let nla_type = read_u16(&data[offset + 2..]) & NLA_TYPE_MASK;
-
-        if nla_len < NLA_HDRLEN || offset + nla_len > data.len() {
-            break;
-        }
-
-        let payload = &data[offset + NLA_HDRLEN..offset + nla_len];
-
+fn parse_tuple_proto(
+    mut data: &[u8],
+    protocol: &mut u8,
+    src_port: &mut u16,
+    dst_port: &mut u16,
+) -> Option<()> {
+    while !data.is_empty() {
+        let (nla_type, payload) = next_attr(&mut data)?;
         match nla_type {
             CTA_PROTO_NUM if !payload.is_empty() => *protocol = payload[0],
             CTA_PROTO_SRC_PORT if payload.len() >= 2 => *src_port = read_u16_be(payload),
             CTA_PROTO_DST_PORT if payload.len() >= 2 => *dst_port = read_u16_be(payload),
             _ => {}
         }
-
-        offset = nla_align(offset + nla_len);
     }
+    Some(())
 }
 
 /// Parse `CTA_COUNTERS` nested attributes.
-fn parse_counters(data: &[u8], bytes: &mut u64, packets: &mut u64) {
-    let mut offset = 0;
-    while offset + NLA_HDRLEN <= data.len() {
-        let nla_len = read_u16(&data[offset..]) as usize;
-        let nla_type = read_u16(&data[offset + 2..]) & NLA_TYPE_MASK;
-
-        if nla_len < NLA_HDRLEN || offset + nla_len > data.len() {
-            break;
-        }
-
-        let payload = &data[offset + NLA_HDRLEN..offset + nla_len];
-
+fn parse_counters(mut data: &[u8], bytes: &mut u64, packets: &mut u64) -> Option<()> {
+    while !data.is_empty() {
+        let (nla_type, payload) = next_attr(&mut data)?;
         match nla_type {
             CTA_COUNTERS_PACKETS if payload.len() >= 8 => *packets = read_u64_be(payload),
             CTA_COUNTERS_BYTES if payload.len() >= 8 => *bytes = read_u64_be(payload),
             _ => {}
         }
-
-        offset = nla_align(offset + nla_len);
     }
+    Some(())
 }
 
 /// Parse `CTA_TIMESTAMP` nested attributes.
@@ -304,18 +271,13 @@ fn parse_counters(data: &[u8], bytes: &mut u64, packets: &mut u64) {
 /// A zero is how the kernel reports "not set" here rather than a real instant —
 /// `stop` is zero on every CREATE, since the flow has not ended — so it is
 /// dropped instead of being exported as 1970.
-fn parse_timestamp(data: &[u8], start_ns: &mut Option<u64>, stop_ns: &mut Option<u64>) {
-    let mut offset = 0;
-    while offset + NLA_HDRLEN <= data.len() {
-        let nla_len = read_u16(&data[offset..]) as usize;
-        let nla_type = read_u16(&data[offset + 2..]) & NLA_TYPE_MASK;
-
-        if nla_len < NLA_HDRLEN || offset + nla_len > data.len() {
-            break;
-        }
-
-        let payload = &data[offset + NLA_HDRLEN..offset + nla_len];
-
+fn parse_timestamp(
+    mut data: &[u8],
+    start_ns: &mut Option<u64>,
+    stop_ns: &mut Option<u64>,
+) -> Option<()> {
+    while !data.is_empty() {
+        let (nla_type, payload) = next_attr(&mut data)?;
         match nla_type {
             CTA_TIMESTAMP_START if payload.len() >= 8 => {
                 *start_ns = Some(read_u64_be(payload)).filter(|ns| *ns != 0);
@@ -325,9 +287,8 @@ fn parse_timestamp(data: &[u8], start_ns: &mut Option<u64>, stop_ns: &mut Option
             }
             _ => {}
         }
-
-        offset = nla_align(offset + nla_len);
     }
+    Some(())
 }
 
 // Helper functions for reading native-endian and network-byte-order integers
@@ -688,6 +649,23 @@ mod tests {
         let mut short = snat_event();
         short[0..4].copy_from_slice(&4u32.to_ne_bytes());
         parse(&short);
+    }
+
+    #[test]
+    fn broken_attribute_lengths_discard_only_the_affected_message() {
+        for broken in [
+            vec![0; 4],
+            vec![255; 4],
+            nested(CTA_COUNTERS_ORIG, &[vec![0; 4]]),
+        ] {
+            let mut buf = snat_event();
+            buf.extend(broken);
+            let len = u32::try_from(buf.len()).unwrap();
+            buf[..4].copy_from_slice(&len.to_ne_bytes());
+            assert!(parse(&buf).is_empty());
+            buf.extend(snat_event());
+            assert_eq!(parse(&buf).len(), 1);
+        }
     }
 
     #[test]
