@@ -121,10 +121,10 @@ def generate_load(sessions, duration, workers):
                 "dev", "lo", check_exit=False)
 
         results = multiprocessing.Queue()
-        each = sessions // workers
+        each, extra = divmod(sessions, workers)
         processes = [
             multiprocessing.Process(target=send_sessions,
-                                    args=(worker, each, duration, results))
+                                    args=(worker, each + (worker < extra), duration, results))
             for worker in range(workers)
         ]
         for process in processes:
