@@ -119,7 +119,15 @@ pub struct FieldShape {
     pub width: Width,
 }
 
+// Validate each entry while constructing the constant profile tables.
+// This also checks new profiles without a separate assertion per table.
 const fn field(source: FieldSource, ipfix: Element, width: Width) -> FieldShape {
+    let consistent = match width {
+        Width::Fixed(declared) => matches!(source.natural_len(), Some(n) if n == declared),
+        Width::Counter => source.is_counter(),
+        Width::Timestamp => source.is_timestamp(),
+    };
+    assert!(consistent, "field width does not match its source");
     FieldShape {
         source,
         ipfix,
@@ -191,31 +199,6 @@ pub const PROFILE_FLOW_ONLY: &[FieldShape] = &[
     field(FieldSource::FlowStart, ie(IE_FLOW_START_MILLISECONDS), Width::Timestamp),
     field(FieldSource::FlowEnd, ie(IE_FLOW_END_MILLISECONDS), Width::Timestamp),
 ];
-
-/// A declared width must match what the source actually produces, or the record
-/// and the template it advertises would disagree.
-const fn shapes_are_consistent(shapes: &[FieldShape]) -> bool {
-    let mut i = 0;
-    while i < shapes.len() {
-        let ok = match shapes[i].width {
-            Width::Fixed(declared) => match shapes[i].source.natural_len() {
-                Some(natural) => declared == natural,
-                None => false,
-            },
-            Width::Counter => shapes[i].source.is_counter(),
-            Width::Timestamp => shapes[i].source.is_timestamp(),
-        };
-        if !ok {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
-const _: () = assert!(shapes_are_consistent(PROFILE_FULL));
-const _: () = assert!(shapes_are_consistent(PROFILE_NAT_SOURCE));
-const _: () = assert!(shapes_are_consistent(PROFILE_FLOW_ONLY));
 
 /// Which export protocol to speak.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
