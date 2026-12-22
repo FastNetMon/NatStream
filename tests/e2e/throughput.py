@@ -29,6 +29,7 @@ what `benches/` is for.
 """
 
 import argparse
+import math
 import multiprocessing
 import os
 import socket
@@ -189,6 +190,11 @@ def main():
     parser.add_argument("--recv-buf", type=int, default=None,
                         help="netlink receive buffer in bytes")
     args = parser.parse_args()
+
+    # A missing stats line means zero drops only after the exporter has
+    # had a chance to sample the socket after the last DELETE.
+    if not math.isfinite(args.settle) or args.settle <= 10:
+        parser.error("--settle must be finite and exceed the 10s stats interval")
 
     if "debug" in os.path.normpath(args.exporter).split(os.sep):
         print("warning: this is a debug build; it drops several times more than\n"
