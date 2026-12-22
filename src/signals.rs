@@ -130,7 +130,14 @@ pub fn poll_readable(fd: RawFd, timeout_ms: i32) -> io::Result<bool> {
     if ret < 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(ret > 0 && (pfd.revents & libc::POLLIN) != 0)
+    signal_ready(pfd.revents)
+}
+
+pub(crate) fn signal_ready(events: libc::c_short) -> io::Result<bool> {
+    if events & (libc::POLLNVAL | libc::POLLERR | libc::POLLHUP) != 0 {
+        return Err(io::Error::other(format!("signalfd poll flags {events:#x}")));
+    }
+    Ok(events & libc::POLLIN != 0)
 }
 
 #[cfg(test)]
@@ -229,6 +236,13 @@ mod tests {
 
         assert!(poll_readable(signals.as_raw_fd(), 0).unwrap());
         assert_eq!(signals.read_pending().unwrap(), vec![libc::SIGUSR1]);
+    }
+
+    #[test]
+    fn polling_a_broken_descriptor_cannot_look_like_a_timeout() {
+        assert!(poll_readable(libc::c_int::MAX, 0).is_err());
+        assert!(signal_ready(libc::POLLHUP).is_err());
+        assert!(signal_ready(libc::POLLERR).is_err());
     }
 
     #[test]

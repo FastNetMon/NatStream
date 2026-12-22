@@ -349,7 +349,7 @@ impl NetlinkSocket {
     /// Returns readiness for `(netlink, aux)`.
     /// # Errors
     ///
-    /// If `poll` fails, including with `EINTR`.
+    /// If polling fails or a descriptor becomes unusable.
     pub fn poll_with(&self, aux_fd: RawFd, timeout_ms: i32) -> Result<(bool, bool), io::Error> {
         let mut fds = [
             libc::pollfd {
@@ -368,10 +368,19 @@ impl NetlinkSocket {
             return Err(io::Error::last_os_error());
         }
         Ok((
-            (fds[0].revents & libc::POLLIN) != 0,
-            (fds[1].revents & libc::POLLIN) != 0,
+            netlink_ready(fds[0].revents)?,
+            crate::signals::signal_ready(fds[1].revents)?,
         ))
     }
+}
+
+fn netlink_ready(events: libc::c_short) -> io::Result<bool> {
+    if events & (libc::POLLNVAL | libc::POLLHUP) != 0 {
+        return Err(io::Error::other(format!("netlink poll flags {events:#x}")));
+    }
+    // recv_batch consumes pending socket errors such as ENOBUFS. Ignoring
+    // POLLERR would cause poll to wake again immediately without a receive.
+    Ok(events & (libc::POLLIN | libc::POLLERR) != 0)
 }
 
 impl Drop for NetlinkSocket {
@@ -386,6 +395,15 @@ impl Drop for NetlinkSocket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poll_surfaces_socket_errors_even_without_input() {
+        assert!(!netlink_ready(0).unwrap());
+        assert!(netlink_ready(libc::POLLIN).unwrap());
+        assert!(netlink_ready(libc::POLLERR).unwrap());
+        assert!(netlink_ready(libc::POLLHUP).is_err());
+        assert!(netlink_ready(libc::POLLNVAL).is_err());
+    }
 
     #[test]
     #[should_panic(expected = "receive batch size overflow")]
