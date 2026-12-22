@@ -696,7 +696,12 @@ fn try_reap(child_pid: libc::pid_t) -> Result<Option<libc::c_int>> {
 
 /// Milliseconds from `now` until `deadline`, clamped to a `poll()` timeout.
 fn ms_until(deadline: Instant, now: Instant) -> i32 {
-    let millis = deadline.saturating_duration_since(now).as_millis();
+    // Rounding down the last fraction of a millisecond would spin in poll(0)
+    // until the deadline actually arrives.
+    let millis = deadline
+        .saturating_duration_since(now)
+        .as_nanos()
+        .div_ceil(1_000_000);
     i32::try_from(millis).unwrap_or(i32::MAX)
 }
 
@@ -882,6 +887,8 @@ mod tests {
         let now = Instant::now();
         assert_eq!(ms_until(now + Duration::from_millis(250), now), 250);
         assert_eq!(ms_until(now + Duration::from_secs(30), now), 30_000);
+        assert_eq!(ms_until(now + Duration::from_nanos(1), now), 1);
+        assert_eq!(ms_until(now + Duration::from_micros(1_001), now), 2);
     }
 
     /// A deadline already past must poll without waiting, not block forever —
