@@ -119,16 +119,17 @@ main() {
     fi
 
     if (( all )); then
-        cases=(
-            "--protocol ipfix    --profile full       --counter-width 8"
-            "--protocol ipfix    --profile full       --counter-width 4"
-            "--protocol ipfix    --profile nat-source --counter-width 8"
-            "--protocol ipfix    --profile flow-only  --counter-width 8"
-            "--protocol netflow9 --profile full       --counter-width 8"
-            "--protocol netflow9 --profile full       --counter-width 4"
-            "--protocol netflow9 --profile flow-only  --counter-width 4"
-            "--protocol ipfix    --profile full       --counter-width 8 --fanout"
-            "--protocol ipfix    --profile full       --counter-width 8 --busy"
+        local protocol profile width
+        for protocol in ipfix netflow9; do
+            for profile in full nat-source flow-only; do
+                for width in 8 4; do
+                    cases+=("--protocol $protocol --profile $profile --counter-width $width")
+                done
+            done
+            cases+=("--protocol $protocol --busy")
+        done
+        cases+=(
+            "--protocol ipfix    --fanout"
             "--protocol netflow9 --template-packets 2"
             "--protocol ipfix    --template-packets 1"
             "--protocol ipfix    --counter-width 4 --mtu 1500"
