@@ -174,7 +174,7 @@ pub const PROFILE_NAT_SOURCE: &[FieldShape] = &[
 ];
 
 /// Only elements every collector's base registry knows. This carries **no NAT
-/// information at all** — the pre-NAT five-tuple and counters, nothing more.
+/// information at all** — only the pre-NAT five-tuple, counters and flow times.
 /// It exists for collectors that cannot decode natEvent or the postNAT
 /// elements, which are not in RFC 3954's field table.
 #[rustfmt::skip]
@@ -298,11 +298,11 @@ const fn netflow9_type(source: FieldSource, ipfix_id: u16) -> u16 {
 /// Which field set to export.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Profile {
-    /// Both NAT directions and both counter directions (14 fields).
+    /// Both NAT directions and both counter directions (17 IPFIX fields, 16 v9 fields).
     Full,
-    /// Source translation only, no postNATDestination elements (12 fields).
+    /// Source translation only (15 IPFIX fields, 14 v9 fields).
     NatSource,
-    /// Five-tuple and counters only; no NAT elements at all (9 fields).
+    /// Five-tuple, counters and flow times (11 IPFIX fields, 11 v9 fields).
     FlowOnly,
 }
 

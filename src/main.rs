@@ -1013,6 +1013,25 @@ mod tests {
         Args::command().debug_assert();
     }
 
+    #[test]
+    fn help_reports_the_resolved_field_counts_for_each_profile() {
+        use clap::CommandFactory;
+        let help = Args::command().render_long_help().to_string();
+        for profile in [Profile::Full, Profile::NatSource, Profile::FlowOnly] {
+            let count = |protocol| {
+                Template::resolve(protocol, profile, CounterWidth::Eight, 256)
+                    .unwrap()
+                    .field_count()
+            };
+            let counts = format!(
+                "{} IPFIX fields, {} v9 fields",
+                count(Protocol::Ipfix),
+                count(Protocol::Netflow9)
+            );
+            assert!(help.contains(&counts), "{profile:?} should list {counts}");
+        }
+    }
+
     /// The defaults are documented in the README and in the field-layout table,
     /// so changing one silently changes what every existing deployment exports.
     #[test]
