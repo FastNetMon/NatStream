@@ -50,15 +50,17 @@ jobs:
     name: check version
     runs-on: ubuntu-latest
     outputs:
+      commit: ${{ steps.checkout.outputs.commit }}
       version: ${{ steps.check.outputs.version }}
       prerelease: ${{ steps.check.outputs.prerelease }}
       tag: ${{ steps.check.outputs.tag }}
       publish: ${{ steps.check.outputs.publish }}
     steps:
       - uses: actions/checkout@v4
+        id: checkout
         with:
-          # Empty on a tag push, where the triggering tag is already the ref.
-          ref: ${{ inputs.tag }}
+          # An unqualified name can select a branch with the same name.
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
 
       - name: Compare the tag with Cargo.toml
         id: check
@@ -127,7 +129,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag }}
+          ref: ${{ needs.version.outputs.commit }}
 
       - name: Build the package
         run: ./build.sh ${{ matrix.target }}
@@ -230,6 +232,7 @@ jobs:
           else
             args=(
               --repo "${GITHUB_REPOSITORY}"
+              --verify-tag
               --title "NatStream ${VERSION}"
               --notes-file notes.md
               --generate-notes
