@@ -28,10 +28,9 @@ pub const NETFLOW9_ALIGNMENT: usize = 4;
 pub const V9_OUT_BYTES: u16 = 23;
 pub const V9_OUT_PKTS: u16 = 24;
 
-/// v9's flow timestamps, "system uptime at which the first/last packet of this
-/// flow was switched" (RFC 3954 section 8) — milliseconds counted from the same
-/// zero as the header's sysUpTime, not from the epoch. IPFIX has no equivalent
-/// and carries absolute epoch milliseconds instead.
+/// Milliseconds since exporter startup (RFC 3954 section 8). IPFIX also
+/// defines uptime-based IEs 21/22, but our IPFIX templates use 152/153
+/// to carry absolute milliseconds.
 pub const V9_LAST_SWITCHED: u16 = 21;
 pub const V9_FIRST_SWITCHED: u16 = 22;
 

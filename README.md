@@ -260,8 +260,11 @@ when it tore it down. The two protocols carry different quantities here:
 A CREATE event reports the same instant for start and end. Linux can send a
 notification timestamp (`CTA_TIMESTAMP_EVENT`) without a lifetime on CREATE.
 On DELETE the exporter prefers the kernel's start and stop timestamps.
-The stop time measures conntrack teardown. It can lag the last packet by the
-idle timeout, so treat both protocols' end fields as estimates of last activity.
+The [IPFIX registry](https://www.iana.org/assignments/ipfix/ipfix.xhtml)
+defines `flowEndMilliseconds` using the last packet. Conntrack provides the
+teardown time, which can lag that packet by the idle timeout. Treat
+`flowEndMilliseconds` and `LAST_SWITCHED` as estimates of last activity.
+Use the IPFIX event time for the session deletion itself.
 
 When lifetime timestamps are absent, NatStream uses the kernel notification
 time if available, then the time it observed the individual event. For a
