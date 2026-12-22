@@ -321,11 +321,11 @@ impl NetlinkSocket {
         Ok(batch.filled)
     }
 
-    /// Get the cumulative number of drops on this socket via `SO_MEMINFO`.
-    pub fn get_drops(&self) -> u64 {
-        const SO_MEMINFO: libc::c_int = 55;
-        const SK_MEMINFO_VARS: usize = 9;
-        const SK_MEMINFO_DROPS: usize = 8;
+    /// Sample the kernel's wrapping drop counter. An unavailable sample
+    /// must be distinguishable from an actual zero after a wrap.
+    pub fn get_drops(&self) -> Option<u32> {
+        const DROPS: usize = libc::SK_MEMINFO_DROPS as usize;
+        const SK_MEMINFO_VARS: usize = DROPS + 1;
 
         let mut meminfo = [0u32; SK_MEMINFO_VARS];
         let mut optlen = socklen::<[u32; SK_MEMINFO_VARS]>();
@@ -333,15 +333,12 @@ impl NetlinkSocket {
             libc::getsockopt(
                 self.fd,
                 libc::SOL_SOCKET,
-                SO_MEMINFO,
+                libc::SO_MEMINFO,
                 meminfo.as_mut_ptr().cast::<libc::c_void>(),
                 &raw mut optlen,
             )
         };
-        if ret < 0 {
-            return 0;
-        }
-        u64::from(meminfo[SK_MEMINFO_DROPS])
+        (ret == 0 && optlen == socklen::<[u32; SK_MEMINFO_VARS]>()).then_some(meminfo[DROPS])
     }
 
     /// Poll this socket together with an auxiliary descriptor (the signalfd),

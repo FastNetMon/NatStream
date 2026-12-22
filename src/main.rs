@@ -196,7 +196,7 @@ fn run_worker(args: &Args, template: Template) -> Result<()> {
     );
 
     let mut last_stats_time = Instant::now();
-    let mut prev_nl_drops: u64 = nl_socket.get_drops();
+    let mut nl_drops = 0u64;
     let mut truncated_msgs: u64 = 0;
     let mut prev_truncated_msgs: u64 = 0;
     let mut foreign_msgs: u64 = 0;
@@ -220,10 +220,8 @@ fn run_worker(args: &Args, template: Template) -> Result<()> {
         if now.duration_since(last_stats_time) >= stats_interval {
             exporter.refresh_path_mtu();
             let collectors = &mut exporter.collectors;
-            // The kernel drop counter is a u32 that wraps, and reads as 0 if
-            // SO_MEMINFO is unavailable, so it is not monotonic in practice.
-            let nl_drops = nl_socket.get_drops();
-            let new_nl_drops = nl_drops.saturating_sub(prev_nl_drops);
+            let new_nl_drops = drop_delta(nl_drops, nl_socket.get_drops());
+            nl_drops += new_nl_drops;
             let send_errors: u64 = collectors.iter().map(|c| c.send_errors).sum();
             let new_send_errors: u64 = collectors
                 .iter()
@@ -252,7 +250,6 @@ fn run_worker(args: &Args, template: Template) -> Result<()> {
                     failure_breakdown(collectors)
                 );
             }
-            prev_nl_drops = nl_drops;
             for collector in collectors {
                 collector.prev_send_errors = collector.send_errors;
             }
@@ -498,6 +495,14 @@ fn join_addresses(addrs: &[SocketAddr]) -> String {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// The socket starts at zero. The low 32 bits of the running total
+/// therefore equal the most recent successful kernel sample.
+fn drop_delta(total: u64, sample: Option<u32>) -> u64 {
+    #[allow(clippy::cast_possible_truncation)]
+    let previous = total as u32;
+    sample.map_or(0, |current| u64::from(current.wrapping_sub(previous)))
 }
 
 /// The collectors that failed since the last report, and how often, for the
@@ -1379,6 +1384,25 @@ mod tests {
         let flags = unsafe { libc::fcntl(collector.socket.as_raw_fd(), libc::F_GETFL) };
         assert!(flags >= 0);
         assert_ne!(flags & libc::O_NONBLOCK, 0);
+    }
+
+    #[test]
+    fn drop_accounting_survives_unavailable_samples_and_counter_wrap() {
+        let mut total = 0u64;
+        for (sample, expected_delta) in [
+            (Some(5), 5),
+            (None, 0),
+            (Some(8), 3),
+            (Some(u32::MAX), u64::from(u32::MAX) - 8),
+            (Some(0), 1),
+            (None, 0),
+            (Some(2), 2),
+        ] {
+            let delta = drop_delta(total, sample);
+            assert_eq!(delta, expected_delta);
+            total += delta;
+        }
+        assert_eq!(total, (1u64 << 32) + 2);
     }
 
     /// The per-collector counters exist so the stats line can say which
