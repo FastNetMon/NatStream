@@ -249,6 +249,7 @@ def main():
         # Tearing the table down turns every entry into a DESTROY event, so the
         # exporter sees two events per entry in total.
         flush_conntrack()
+        offer_seconds = time.monotonic() - started
 
         # Let the exporter drain what is queued, and let its stats line fire.
         time.sleep(args.settle)
@@ -260,13 +261,13 @@ def main():
         received = len(collector.records)
         netlink_drops = read_exporter_drops(exporter)
         collector_drops = collector.dropped
-        rate = offered / creation_seconds if creation_seconds else 0.0
+        rate = offered / offer_seconds if offer_seconds else 0.0
 
         print()
         print("  --- offered to the exporter ---")
         print(f"  datagrams sent     {sent:>10,}  in {creation_seconds:.2f}s")
         print(f"  conntrack entries  {tracked:>10,}  (ports get reused, so below the sends)")
-        print(f"  events offered     {offered:>10,}  one CREATE and one DELETE each, "
+        print(f"  events offered     {offered:>10,}  CREATE and DELETE in {offer_seconds:.2f}s, "
               f"~{rate:,.0f}/s")
         print()
         print("  --- what the exporter did with them ---")
