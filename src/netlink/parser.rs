@@ -29,7 +29,7 @@ where
         let nlmsg_len = read_u32(&buf[offset..]) as usize;
         let nlmsg_type = read_u16(&buf[offset + 4..]);
 
-        if nlmsg_len < NLMSG_HDRLEN + NFGENMSG_LEN || offset + nlmsg_len > len {
+        if nlmsg_len < NLMSG_HDRLEN || nlmsg_len > len - offset {
             break;
         }
 
@@ -37,7 +37,12 @@ where
         // this check the low byte alone decides, and NLMSG_ERROR (0x2) is
         // indistinguishable from IPCTNL_MSG_CT_DELETE, as is any message from
         // another nfnetlink subsystem whose type happens to collide.
-        if nlmsg_type < NLMSG_MIN_TYPE || (nlmsg_type >> 8) != NFNL_SUBSYS_CTNETLINK {
+        // A well-framed control message need not carry an nfgenmsg. Skip
+        // this message while preserving the rest of the datagram.
+        if nlmsg_type < NLMSG_MIN_TYPE
+            || (nlmsg_type >> 8) != NFNL_SUBSYS_CTNETLINK
+            || nlmsg_len < NLMSG_HDRLEN + NFGENMSG_LEN
+        {
             offset = nla_align(offset + nlmsg_len);
             continue;
         }
@@ -635,6 +640,18 @@ mod tests {
         );
 
         assert!(parse(&buf).is_empty());
+    }
+
+    #[test]
+    fn header_only_messages_do_not_hide_the_next_event() {
+        for kind in [1, 3, NFNL_SUBSYS_CTNETLINK << 8] {
+            // NLMSG_NOOP and NLMSG_DONE can omit the nfgenmsg entirely.
+            let mut buf = vec![0u8; NLMSG_HDRLEN];
+            buf[..4].copy_from_slice(&u32::try_from(NLMSG_HDRLEN).unwrap().to_ne_bytes());
+            buf[4..6].copy_from_slice(&kind.to_ne_bytes());
+            buf.extend_from_slice(&snat_event());
+            assert_eq!(parse(&buf).len(), 1, "type {kind}");
+        }
     }
 
     #[test]
