@@ -8,6 +8,7 @@ field names, which lets one assertion cover both.
 Run it directly to watch a live export:
 
     python3 tests/e2e/flowdecode.py --bind 127.0.0.1:4739
+    python3 tests/e2e/flowdecode.py --bind '[::1]:4739'
 """
 
 import argparse
@@ -383,8 +384,17 @@ def main():
                         help="stop after this many seconds (0 means never)")
     args = parser.parse_args()
 
-    host, _, port = args.bind.rpartition(":")
-    collector = Collector(host, int(port))
+    host, sep, port = args.bind.rpartition(":")
+    if not sep or not port:
+        parser.error("--bind needs an address and port")
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+        if ":" not in host:
+            parser.error("expected an IPv6 address inside brackets")
+    try:
+        collector = Collector(host, int(port))
+    except (OSError, ValueError, OverflowError) as error:
+        parser.error(f"cannot listen on {args.bind}: {error}")
     print(f"listening on {collector.address}", flush=True)
 
     deadline = time.monotonic() + args.timeout if args.timeout else None
