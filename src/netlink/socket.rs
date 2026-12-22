@@ -50,14 +50,24 @@ impl ReceiveBatch {
     ///
     /// # Panics
     ///
-    /// If either dimension is zero, which would make the batch useless.
+    /// If either dimension is zero, the slot count exceeds the system call's
+    /// range, or the total storage size overflows.
     #[must_use]
     pub fn new(slots: usize, slot_len: usize) -> Self {
         assert!(slots > 0, "a batch needs at least one slot");
         assert!(slot_len > 0, "a slot needs room for a datagram");
 
+        assert!(
+            libc::c_uint::try_from(slots).is_ok(),
+            "too many receive slots"
+        );
+        // wire_up relies on every index * slot_len lying inside storage,
+        // including in optimized builds where integer arithmetic can wrap.
+        let storage_len = slots
+            .checked_mul(slot_len)
+            .expect("receive batch size overflow");
         let mut batch = ReceiveBatch {
-            storage: vec![0u8; slots * slot_len],
+            storage: vec![0u8; storage_len],
             slot_len,
             addresses: vec![unsafe { std::mem::zeroed() }; slots],
             iovecs: vec![
@@ -370,5 +380,24 @@ impl Drop for NetlinkSocket {
             libc::close(self.fd);
         }
         debug!("Netlink socket closed (fd={})", self.fd);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "receive batch size overflow")]
+    fn receive_batch_checks_the_total_size_before_allocating() {
+        let _ = ReceiveBatch::new(2, usize::MAX);
+    }
+
+    #[test]
+    fn a_new_batch_has_the_requested_capacity_but_no_filled_slots() {
+        let batch = ReceiveBatch::new(3, 128);
+        assert_eq!(batch.capacity(), 3);
+        assert_eq!(batch.storage.len(), 384);
+        assert_eq!(batch.filled, 0);
     }
 }
