@@ -74,7 +74,7 @@ jobs:
           # was given, and releases nothing if it was given none.
           if [ -n "${INPUT_TAG}" ]; then
             tag="${INPUT_TAG}"
-          elif [ "${GITHUB_REF_TYPE}" = tag ]; then
+          elif [ "${GITHUB_EVENT_NAME}" = push ] && [ "${GITHUB_REF_TYPE}" = tag ]; then
             tag="${GITHUB_REF_NAME}"
           else
             tag=''
