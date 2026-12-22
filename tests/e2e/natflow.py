@@ -37,16 +37,17 @@ IPV4_UDP_OVERHEAD = 28
 # Short enough to observe a retransmit without stretching the test out.
 TEMPLATE_INTERVAL = 2
 
-FIELDS_PER_PROFILE = {"full": 16, "nat-source": 14, "flow-only": 11}
+FIELDS_PER_PROFILE = {
+    "ipfix": {"full": 17, "nat-source": 15, "flow-only": 11},
+    "netflow9": {"full": 16, "nat-source": 14, "flow-only": 11},
+}
 
-# Keyed by (profile, counter width), then by protocol: the two flow timestamps
-# are 8 bytes each under IPFIX and 4 each under NetFlow v9, which is the only
-# place the record layouts differ.
+# IPFIX NAT profiles also carry the RFC 8158 event timestamp.
 RECORD_SIZES = {
-    ("full", "8"): {"ipfix": 74, "netflow9": 66},
-    ("full", "4"): {"ipfix": 58, "netflow9": 50},
-    ("nat-source", "8"): {"ipfix": 68, "netflow9": 60},
-    ("nat-source", "4"): {"ipfix": 52, "netflow9": 44},
+    ("full", "8"): {"ipfix": 82, "netflow9": 66},
+    ("full", "4"): {"ipfix": 66, "netflow9": 50},
+    ("nat-source", "8"): {"ipfix": 76, "netflow9": 60},
+    ("nat-source", "4"): {"ipfix": 60, "netflow9": 44},
     ("flow-only", "8"): {"ipfix": 61, "netflow9": 53},
     ("flow-only", "4"): {"ipfix": 45, "netflow9": 37},
 }
@@ -251,7 +252,7 @@ def verify_export(collector, client_port, arrived, protocol, profile,
     check(template.template_id == 256,
           f"template id is {template.template_id}, expected the default 256")
 
-    expected_fields = FIELDS_PER_PROFILE[profile]
+    expected_fields = FIELDS_PER_PROFILE[protocol][profile]
     check(len(template.fields) == expected_fields,
           f"template has {len(template.fields)} fields, "
           f"expected {expected_fields} for {profile}")
@@ -320,6 +321,14 @@ def verify_export(collector, client_port, arrived, protocol, profile,
 
             check(end >= start,
                   f"a record ended at {end} before it started at {start}{context}")
+
+            if protocol == "ipfix" and profile != "flow-only":
+                observed = record.get("observationTimeMilliseconds", 0)
+                check(abs(now_ms - observed) < 3_600_000,
+                      f"missing or invalid NAT44 observation time {observed}{context}")
+            else:
+                check("observationTimeMilliseconds" not in record,
+                      f"unexpected NAT44 event time in {protocol}/{profile}{context}")
 
             if protocol == "ipfix":
                 check(start > 0,

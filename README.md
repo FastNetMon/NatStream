@@ -170,14 +170,15 @@ field table. They are a Cisco NAT Event Logging convention there. Support
 varies by collector and by collector version, which is what the profiles are
 for: pick the largest field set your collector actually decodes.
 
-| Profile | Fields | IPFIX record (8B / 4B counters) | v9 record (8B / 4B) | Carries |
+| Profile | Fields (IPFIX / v9) | IPFIX record (8B / 4B counters) | v9 record (8B / 4B) | Carries |
 |---|---|---|---|---|
-| `full` | 16 | 74 B / 58 B | 66 B / 50 B | Both NAT directions and both counter directions |
-| `nat-source` | 14 | 68 B / 52 B | 60 B / 44 B | Source translation only; drops `postNATDestination*` |
-| `flow-only` | 11 | 61 B / 45 B | 53 B / 37 B | **No NAT information at all** — pre-NAT five-tuple, counters and timestamps only |
+| `full` | 17 / 16 | 82 B / 66 B | 66 B / 50 B | Both NAT directions and both counter directions |
+| `nat-source` | 15 / 14 | 76 B / 60 B | 60 B / 44 B | Source translation only, omitting `postNATDestination*` |
+| `flow-only` | 11 / 11 | 61 B / 45 B | 53 B / 37 B | Pre-NAT five-tuple, counters and flow timestamps without NAT information |
 
-The two protocols differ in size only because of the flow timestamps: 8 bytes
-each under IPFIX, 4 each under NetFlow v9.
+IPFIX uses 8-byte flow timestamps and NetFlow v9 uses 4-byte ones. The two
+IPFIX NAT profiles also append an 8-byte event timestamp. Collectors with
+fixed layouts need to account for this extra field on upgrade.
 
 Rough starting points, worth confirming against your own version: pmacct
 (`nfacctd`) and nfdump 1.7+ handle `full`; ntopng and NEL-aware commercial
@@ -193,9 +194,8 @@ clamp count is reported in the periodic stats line.
 
 ## Record layout
 
-Both protocols carry the same values in the same order. They differ in how the
-elements are identified, and — for the two timestamps alone — in what the value
-actually measures.
+Both protocols carry the shared fields in the same order. Field 17 is specific
+to IPFIX NAT event records.
 
 | # | Field | IPFIX IE | NetFlow v9 type | Bytes | Profiles |
 |---|---|---|---|---|---|
@@ -215,6 +215,7 @@ actually measures.
 | 14 | reply packets | 2 + PEN 29305 | 24 `OUT_PKTS` | 4 or 8 | all |
 | 15 | flow start | 152 `flowStartMilliseconds` | 22 `FIRST_SWITCHED` | 8 / 4 | all |
 | 16 | flow end | 153 `flowEndMilliseconds` | 21 `LAST_SWITCHED` | 8 / 4 | all |
+| 17 | event time | 323 `observationTimeMilliseconds` | — | 8 | IPFIX full, nat-source |
 
 Fields 7–10 come from the conntrack reply tuple, so SNAT, DNAT and combined
 translations all report the address and port they actually rewrote; a direction
@@ -255,6 +256,12 @@ When lifetime timestamps are absent, NatStream uses the kernel notification
 time if available, then the time it observed the individual event. For a
 DELETE with no lifetime this loses the session duration.
 
+Field 17 identifies when the NAT session was created or deleted, as required
+by [RFC 8158, Section 4.6.1](https://www.rfc-editor.org/rfc/rfc8158.html#section-4.6.1).
+It uses the kernel notification time in Unix milliseconds, falling back to
+the matching lifetime endpoint and then the local observation time. A DELETE
+without a stop timestamp never substitutes its start for the event time.
+
 ## FAQ
 
 **All my counters are zero.** Conntrack accounting is off. The exporter tries to
@@ -294,9 +301,8 @@ direction is carried as plain `OUT_BYTES`/`OUT_PKTS`. See
 
 **The post-NAT destination is identical to the destination — can I drop it?** On
 a box that only does source NAT, yes: that is what `--profile nat-source` is for.
-It drops fields 9 and 10 and leaves the rest, 68 B per IPFIX record instead of 74.
-Those
-two fields come from the conntrack reply tuple's *source*, and nothing rewrites the
+It drops fields 9 and 10 and leaves the rest, 76 B per IPFIX record instead of 82.
+Those two fields come from the conntrack reply tuple's *source*, and nothing rewrites the
 destination under plain SNAT or masquerade, so they repeat fields 4 and 6 exactly.
 They stop repeating as soon as anything translates the destination — a `DNAT` port
 forward, a `REDIRECT` to a transparent proxy, hairpin NAT, a load-balancing rule —

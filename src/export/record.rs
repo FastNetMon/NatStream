@@ -1,11 +1,6 @@
-//! The data record body, which is very nearly identical under every export
-//! protocol.
-//!
-//! IPFIX and `NetFlow` v9 differ in their message header and in how a template is
-//! described, but a record is just the field values concatenated in template
-//! order — so this is written once and shared. The one value that is not shared
-//! is a flow timestamp, which v9 measures against its own sysUpTime; see
-//! [`TimeBase`].
+//! Data records are the field values concatenated in template order. IPFIX
+//! and `NetFlow` v9 share the field writer but use different clocks for flow
+//! times. IPFIX NAT records also include an absolute event time (RFC 8158).
 
 use std::time::Duration;
 
@@ -67,6 +62,16 @@ impl TimeBase {
         timestamp_ns / 1_000_000
     }
 
+    /// RFC 8158 timestamps the event itself. When the kernel lacks a
+    /// notification timestamp, use the corresponding lifetime endpoint.
+    fn observation_ms(self, event: &ConntrackEvent) -> u64 {
+        let endpoint = match event.nat_event {
+            NatEventType::Create => event.flow_start_ns,
+            NatEventType::Delete => event.flow_end_ns,
+        };
+        event.event_time_ns.or(endpoint).unwrap_or(self.observed_ns) / 1_000_000
+    }
+
     /// NEW can carry only the event timestamp. If DELETE lacks the start,
     /// use the stop as both endpoints to avoid a negative duration.
     fn start_of(self, event: &ConntrackEvent) -> u64 {
@@ -108,6 +113,7 @@ fn value_of(source: FieldSource, event: &ConntrackEvent, time: TimeBase) -> Valu
         FieldSource::ReplyPackets => Value::Counter(event.reply_packets),
         FieldSource::FlowStart => Value::Timestamp(time.start_of(event)),
         FieldSource::FlowEnd => Value::Timestamp(time.end_of(event)),
+        FieldSource::ObservationTime => Value::Timestamp(time.observation_ms(event)),
     }
 }
 
@@ -254,7 +260,12 @@ mod tests {
         assert_eq!(be64(&r[50..58]), 9);
         assert_eq!(be64(&r[58..66]), FIXTURE_START_MS, "flowStartMilliseconds");
         assert_eq!(be64(&r[66..74]), FIXTURE_END_MS, "flowEndMilliseconds");
-        assert_eq!(r.len(), 74);
+        assert_eq!(
+            be64(&r[74..82]),
+            FIXTURE_START_MS,
+            "observationTimeMilliseconds"
+        );
+        assert_eq!(r.len(), 82);
     }
 
     #[test]
@@ -278,7 +289,7 @@ mod tests {
         let (r, saturated) = encode(&template, &event());
 
         assert_eq!(saturated, 0);
-        assert_eq!(r.len(), 58);
+        assert_eq!(r.len(), 66);
         // Everything up to the counters is byte-identical to the wide record.
         let (wide, _) = encode(
             &self::template(Profile::Full, CounterWidth::Eight),
@@ -327,7 +338,7 @@ mod tests {
         let template = template(Profile::NatSource, CounterWidth::Eight);
         let (r, _) = encode(&template, &event());
 
-        assert_eq!(r.len(), 68);
+        assert_eq!(r.len(), 76);
         assert_eq!(r[0], NAT44_SESSION_CREATE);
         assert_eq!(&r[14..18], &[203, 0, 113, 5], "postNATSourceIPv4Address");
         assert_eq!(be16(&r[18..20]), 40000);
@@ -337,6 +348,26 @@ mod tests {
     }
 
     // ---- Flow timestamps ----
+
+    #[test]
+    fn nat_event_time_tracks_the_notification_then_the_matching_endpoint() {
+        for profile in [Profile::Full, Profile::NatSource] {
+            let template = template(profile, CounterWidth::Eight);
+            let observation = |ev: &ConntrackEvent| {
+                let (record, _) = encode(&template, ev);
+                be64(&record[record.len() - 8..])
+            };
+            let mut ev = event();
+            assert_eq!(observation(&ev), FIXTURE_START_MS);
+            ev.nat_event = NatEventType::Delete;
+            assert_eq!(observation(&ev), FIXTURE_END_MS);
+            ev.event_time_ns = Some(FIXTURE_END_NS + 30_123_456);
+            assert_eq!(observation(&ev), FIXTURE_END_MS + 30);
+            ev.event_time_ns = None;
+            ev.flow_end_ns = None;
+            assert_eq!(observation(&ev), OBSERVED_NS / 1_000_000);
+        }
+    }
 
     #[test]
     fn kernel_notification_time_precedes_the_local_fallback() {

@@ -48,6 +48,7 @@ IPFIX_ELEMENTS = {
     (None, 227): "postNAPTSourceTransportPort",
     (None, 228): "postNAPTDestinationTransportPort",
     (None, 230): "natEvent",
+    (None, 323): "observationTimeMilliseconds",
     (REVERSE_PEN, 1): "reverseOctetDeltaCount",
     (REVERSE_PEN, 2): "reversePacketDeltaCount",
 }
@@ -65,7 +66,7 @@ NETFLOW9_ELEMENTS = {
     24: "reversePacketDeltaCount",
 }
 
-TIMESTAMP_FIELDS = {"flowStartMilliseconds", "flowEndMilliseconds"}
+TIMESTAMP_FIELDS = {"flowStartMilliseconds", "flowEndMilliseconds", "observationTimeMilliseconds"}
 
 ADDRESS_FIELDS = {
     "sourceIPv4Address",

@@ -88,6 +88,8 @@ pub const IE_POST_NAT_DESTINATION_IPV4_ADDRESS: u16 = 226; // 4 bytes
 pub const IE_POST_NAPT_SOURCE_TRANSPORT_PORT: u16 = 227; // 2 bytes
 pub const IE_POST_NAPT_DESTINATION_TRANSPORT_PORT: u16 = 228; // 2 bytes
 pub const IE_NAT_EVENT: u16 = 230; // 1 byte
+/// Mandatory event time for NAT44 session create/delete (RFC 8158, Table 5).
+pub const IE_OBSERVATION_TIME_MILLISECONDS: u16 = 323; // 8 bytes
 
 // ---- NAT event types (RFC 8158) ----
 

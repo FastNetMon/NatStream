@@ -10,7 +10,7 @@ use anyhow::{Result, bail};
 use super::elements::{
     ENTERPRISE_NUMBER_LEN, FIELD_SPECIFIER_LEN, IE_DESTINATION_IPV4_ADDRESS,
     IE_DESTINATION_TRANSPORT_PORT, IE_FLOW_END_MILLISECONDS, IE_FLOW_START_MILLISECONDS,
-    IE_NAT_EVENT, IE_OCTET_DELTA_COUNT, IE_PACKET_DELTA_COUNT,
+    IE_NAT_EVENT, IE_OBSERVATION_TIME_MILLISECONDS, IE_OCTET_DELTA_COUNT, IE_PACKET_DELTA_COUNT,
     IE_POST_NAPT_DESTINATION_TRANSPORT_PORT, IE_POST_NAPT_SOURCE_TRANSPORT_PORT,
     IE_POST_NAT_DESTINATION_IPV4_ADDRESS, IE_POST_NAT_SOURCE_IPV4_ADDRESS, IE_PROTOCOL_IDENTIFIER,
     IE_SOURCE_IPV4_ADDRESS, IE_SOURCE_TRANSPORT_PORT, IPFIX_FLOW_TIME_LEN, IPFIX_HEADER_LEN,
@@ -39,6 +39,7 @@ pub enum FieldSource {
     ReplyPackets,
     FlowStart,
     FlowEnd,
+    ObservationTime,
 }
 
 impl FieldSource {
@@ -46,6 +47,7 @@ impl FieldSource {
     /// timestamps depend on the protocol, so both return `None`.
     pub const fn natural_len(self) -> Option<u16> {
         match self {
+            FieldSource::ObservationTime => Some(IPFIX_FLOW_TIME_LEN),
             FieldSource::NatEvent | FieldSource::Protocol => Some(1),
             FieldSource::SrcPort
             | FieldSource::DstPort
@@ -147,6 +149,7 @@ pub const PROFILE_FULL: &[FieldShape] = &[
     field(FieldSource::ReplyPackets, reverse_ie(IE_PACKET_DELTA_COUNT), Width::Counter),
     field(FieldSource::FlowStart, ie(IE_FLOW_START_MILLISECONDS), Width::Timestamp),
     field(FieldSource::FlowEnd, ie(IE_FLOW_END_MILLISECONDS), Width::Timestamp),
+    field(FieldSource::ObservationTime, ie(IE_OBSERVATION_TIME_MILLISECONDS), Width::Fixed(IPFIX_FLOW_TIME_LEN)),
 ];
 
 /// For collectors that know the source-NAT elements but not the destination
@@ -167,6 +170,7 @@ pub const PROFILE_NAT_SOURCE: &[FieldShape] = &[
     field(FieldSource::ReplyPackets, reverse_ie(IE_PACKET_DELTA_COUNT), Width::Counter),
     field(FieldSource::FlowStart, ie(IE_FLOW_START_MILLISECONDS), Width::Timestamp),
     field(FieldSource::FlowEnd, ie(IE_FLOW_END_MILLISECONDS), Width::Timestamp),
+    field(FieldSource::ObservationTime, ie(IE_OBSERVATION_TIME_MILLISECONDS), Width::Fixed(IPFIX_FLOW_TIME_LEN)),
 ];
 
 /// Only elements every collector's base registry knows. This carries **no NAT
@@ -393,6 +397,10 @@ impl Template {
         let fields: Vec<ResolvedField> = profile
             .shapes()
             .iter()
+            // RFC 8158 specifies observationTimeMilliseconds only for IPFIX.
+            .filter(|shape| {
+                protocol == Protocol::Ipfix || shape.source != FieldSource::ObservationTime
+            })
             .map(|shape| {
                 let (id, pen) = match protocol {
                     Protocol::Ipfix => (shape.ipfix.id, shape.ipfix.pen),
@@ -471,7 +479,7 @@ impl Template {
     ///
     /// # Panics
     ///
-    /// If a profile ever held more than `u16::MAX` fields. The largest has 14.
+    /// If a profile ever held more than `u16::MAX` fields. The largest has 17.
     pub fn field_count(&self) -> u16 {
         u16::try_from(self.fields.len()).expect("a profile has a handful of fields")
     }
@@ -518,19 +526,17 @@ mod tests {
     /// Field count and record size are the two numbers they have to match
     /// against their collector, so a silent change to either is a bug.
     ///
-    /// The two protocols agree on every field but the timestamps, which cost
-    /// 16 bytes under IPFIX and 8 under v9, so the sizes are listed per
-    /// protocol rather than shared.
+    /// IPFIX has wider flow times and a separate event timestamp on NAT records.
     #[test]
     fn profiles_carry_the_documented_field_count_and_record_size() {
         let expected = [
-            (Profile::Full, 16, (74, 58), (66, 50)),
-            (Profile::NatSource, 14, (68, 52), (60, 44)),
-            (Profile::FlowOnly, 11, (61, 45), (53, 37)),
+            (Profile::Full, (17, 82, 66), (16, 66, 50)),
+            (Profile::NatSource, (15, 76, 60), (14, 60, 44)),
+            (Profile::FlowOnly, (11, 61, 45), (11, 53, 37)),
         ];
 
-        for (profile, fields, ipfix_sizes, v9_sizes) in expected {
-            for (protocol, (wide_record, narrow_record)) in [
+        for (profile, ipfix_sizes, v9_sizes) in expected {
+            for (protocol, (fields, wide_record, narrow_record)) in [
                 (Protocol::Ipfix, ipfix_sizes),
                 (Protocol::Netflow9, v9_sizes),
             ] {
@@ -581,11 +587,27 @@ mod tests {
                 (2, PEN, 8),    // reversePacketDeltaCount
                 (152, None, 8), // flowStartMilliseconds
                 (153, None, 8), // flowEndMilliseconds
+                (323, None, 8), // observationTimeMilliseconds
             ]
         );
     }
 
-    /// Same values, but v9 has no enterprise mechanism, so the reverse counters
+    #[test]
+    fn only_ipfix_nat_templates_append_the_event_time() {
+        for (protocol, profile, width) in every_configuration() {
+            let template = resolve(protocol, profile, width);
+            let mut times = template.fields.iter().filter(|f| f.id == 323);
+            if protocol == Protocol::Ipfix && profile != Profile::FlowOnly {
+                let time = times.next().expect("mandatory NAT44 event time");
+                assert_eq!(time.pen, None);
+                assert_eq!(time.length, 8);
+                assert_eq!(template.fields.last().unwrap().id, 323);
+            }
+            assert!(times.next().is_none());
+        }
+    }
+
+    /// v9 has no enterprise mechanism, so the reverse counters
     /// become the dedicated `OUT_BYTES/OUT_PKTS` types.
     #[test]
     #[rustfmt::skip] // the expected IDs read as one sequence, not one per line

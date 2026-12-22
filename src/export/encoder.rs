@@ -31,9 +31,8 @@ fn message_len(value: usize) -> u16 {
 
 /// Pre-allocated message encoder for both export protocols.
 ///
-/// The data record body is identical under IPFIX and `NetFlow` v9 — same fields,
-/// same order, same widths — so only the message header and the way a template
-/// is described differ.
+/// The resolved template describes both the advertised fields and the bytes
+/// written by the shared record encoder.
 pub struct Encoder {
     buf: [u8; MAX_MSG_SIZE],
     offset: usize,
@@ -323,14 +322,13 @@ mod tests {
     /// Captured from the exporter on the wire, with the export time zeroed. The
     /// default configuration must keep producing exactly these bytes.
     ///
-    /// It last changed when the flow timestamps (IEs 152/153) were appended;
-    /// changing it again means every deployed collector has to be re-checked,
-    /// so it is meant to be hard to do by accident.
-    const GOLDEN_IPFIX_TEMPLATE_MESSAGE: &str = "000a006000000000000000000000000000020050\
-                                                 0100001000e600010004000100080004000c0004\
+    /// Changing this means rechecking deployed collectors. The last field
+    /// is observationTimeMilliseconds (IE 323), required by RFC 8158.
+    const GOLDEN_IPFIX_TEMPLATE_MESSAGE: &str = "000a006400000000000000000000000000020054\
+                                                 0100001100e600010004000100080004000c0004\
                                                  00070002000b000200e1000400e3000200e20004\
                                                  00e4000200010008000200088001000800007279\
-                                                 80020008000072790098000800990008";
+                                                 8002000800007279009800080099000801430008";
 
     #[test]
     fn the_default_template_message_is_unchanged_on_the_wire() {
@@ -384,7 +382,7 @@ mod tests {
         assert_eq!(be16(&msg[16..18]), IPFIX_TEMPLATE_SET_ID);
         assert_eq!(be16(&msg[18..20]) as usize, set_size);
         assert_eq!(be16(&msg[20..22]), DEFAULT_TEMPLATE_ID);
-        assert_eq!(be16(&msg[22..24]), 16);
+        assert_eq!(be16(&msg[22..24]), 17);
     }
 
     #[test]
@@ -422,7 +420,7 @@ mod tests {
         }
 
         assert_eq!(offset, msg.len(), "template set consumes the whole message");
-        assert_eq!(record_size, 74);
+        assert_eq!(record_size, 82);
     }
 
     #[test]
@@ -493,7 +491,7 @@ mod tests {
                 "{len} bytes exceeds the {MAX_MSG_SIZE} byte limit"
             );
             // One more record would not have fit.
-            assert!(len + 58 > MAX_MSG_SIZE);
+            assert!(len + template().record_size > MAX_MSG_SIZE);
         }
     }
 
