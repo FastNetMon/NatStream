@@ -194,15 +194,40 @@ collectors generally do too. Collectors limited to their base registry need
 the translation. Use `tshark -d udp.port==<port>,cflow -V` to see exactly what a
 dissector makes of your export before blaming a collector.
 
-`--counter-width 4` exists because NetFlow v9's `IN_BYTES`/`OUT_BYTES` default to
-four bytes and some collectors expect exactly that. Conntrack counters are 64-bit,
-so a value too large for a four-byte field is **clamped, not truncated**, and the
-clamp count is reported in the periodic stats line.
+The default 8-byte counters preserve the kernel's 64-bit values. Choose
+`--counter-width 4` only for collectors that need it and flows whose counts
+fit. [RFC 7011 §6.2](https://www.rfc-editor.org/rfc/rfc7011.html#section-6.2)
+assumes the reduced width can represent the values being exported. In
+4-byte mode NatStream clamps larger values to 4,294,967,295 and reports
+the number of affected counters in its periodic stats.
+
+### Destination logging and delivery
+
+Every profile retains the original destination address and port. The default
+`full` profile also records the translated destination address and port.
+Use `full` when you need to identify the backend reached through DNAT.
+[RFC 8158 §4.1](https://www.rfc-editor.org/rfc/rfc8158.html#section-4.1)
+recognizes that some deployments require destination logging. It highlights
+the storage cost and the privacy implications of linking subscribers to
+the remote services they contact.
+
+NatStream sends cleartext UDP. Protect the path to each collector and
+limit access to the resulting logs, including verbose daemon output
+([RFC 8158 §7](https://www.rfc-editor.org/rfc/rfc8158.html#section-7)).
+Packets can be lost or reordered. Use UDP only where some loss is acceptable
+([RFC 7011 §10.3.2](https://www.rfc-editor.org/rfc/rfc7011.html#section-10.3.2)).
+A successful local send does not confirm delivery or retention.
+
+The IPFIX implementation covers the UDP message format. It lacks the
+PR-SCTP transport and DTLS support specified in
+[RFC 7011 §10.1](https://www.rfc-editor.org/rfc/rfc7011.html#section-10.1)
+and [§11.1](https://www.rfc-editor.org/rfc/rfc7011.html#section-11.1).
 
 ## Record layout
 
-Both protocols carry the shared fields in the same order. Field 17 is specific
-to IPFIX NAT event records.
+The table numbers follow the full IPFIX profile. Shorter profiles skip the
+omitted fields and keep the others in order. IE 323 is last in each IPFIX
+NAT profile, at position 17 in `full` and 15 in `nat-source`.
 
 | # | Field | IPFIX IE | NetFlow v9 type | Bytes | Profiles |
 |---|---|---|---|---|---|
@@ -270,7 +295,7 @@ When lifetime timestamps are absent, NatStream uses the kernel notification
 time if available, then the time it observed the individual event. For a
 DELETE with no lifetime this loses the session duration.
 
-Field 17 identifies when the NAT session was created or deleted, as required
+IE 323 identifies when the NAT session was created or deleted, as required
 by [RFC 8158, Section 4.6.1](https://www.rfc-editor.org/rfc/rfc8158.html#section-4.6.1).
 It uses the kernel notification time in Unix milliseconds, falling back to
 the matching lifetime endpoint and then the local observation time. A DELETE
