@@ -143,9 +143,11 @@ gh workflow run release.yml --ref master -f tag=0.1.0
 
 An existing release keeps its notes; only the packages are attached.
 
-Set the `DEB_MAINTAINER` repository variable to a real `Name <email>`;
-without it the packages carry the placeholder maintainer from
-`packaging/build-deb.sh`.
+Publishing requires the `DEB_MAINTAINER` repository variable in
+`Name <email>` format. A blank manual build still works without it.
+Local builds use `MAINTAINER`, then the Git user name and email. When
+neither is available, the package carries `root@localhost` as a local
+placeholder. Lintian rejects this address for distribution.
 
 ## License
 

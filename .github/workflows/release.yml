@@ -33,9 +33,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # The Maintainer field of every package built here. Set the DEB_MAINTAINER
-  # repository variable to a real "Name <email>"; without it the packages carry
-  # the placeholder from packaging/build-deb.sh.
+  # Publishing requires DEB_MAINTAINER. Build-only runs may use the
+  # fallback that local packaging provides.
   MAINTAINER: ${{ vars.DEB_MAINTAINER }}
   DEB_REVISION: ${{ inputs.deb_revision || '1' }}
 
@@ -85,6 +84,10 @@ jobs:
             publish=true
             if [ "${tag#v}" != "${version}" ]; then
               echo "::error::tag ${tag} does not match Cargo.toml version ${version}"
+              exit 1
+            fi
+            if [[ ! "${MAINTAINER:-}" =~ [^[:space:]] ]]; then
+              echo "::error::Set the DEB_MAINTAINER repository variable to Name <email> before publishing"
               exit 1
             fi
           else
