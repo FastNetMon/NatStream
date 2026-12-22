@@ -18,7 +18,8 @@
 set -euo pipefail
 
 readonly SKIP=77
-readonly ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+readonly ROOT
 readonly SMOKE="$ROOT/tests/e2e/netns_smoke.py"
 readonly THROUGHPUT="$ROOT/tests/e2e/throughput.py"
 

@@ -20,7 +20,8 @@
 set -euo pipefail
 
 readonly SKIP=77
-readonly ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+readonly ROOT
 readonly HERE="$ROOT/tests/e2e/qemu"
 readonly WORK="$ROOT/target/qemu-e2e"
 readonly IMAGE="$WORK/rootfs.ext4"
