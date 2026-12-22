@@ -122,7 +122,9 @@ git push origin 0.2.0
 `0.2.0` and `v0.2.0` both trigger it, since the repository has tags of each
 kind. The workflow refuses to build if the tag and `Cargo.toml` disagree, so a
 mismatch costs a failed job rather than a wrong package. A version with a
-suffix (`0.2.0-rc1`) is published as a pre-release.
+prerelease suffix such as `0.2.0-rc1` is published as a pre-release.
+The package uses `0.2.0~rc1-1~deb13` so `dpkg` upgrades it to
+`0.2.0-1~deb13` when the final version ships.
 
 Before publishing, the Ubuntu 24.04 package is installed and purged on the
 runner, which is the same distribution: a maintainer script that fails, a

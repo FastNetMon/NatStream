@@ -16,7 +16,13 @@ version=$(awk -F'"' '/^version[[:space:]]*=/ {print $2; exit}' "${SRC_DIR}/Cargo
 [ -n "${version}" ] || { echo "could not read version from Cargo.toml" >&2; exit 1; }
 
 arch=$(dpkg --print-architecture)
-deb_version="${version}-${DEB_REVISION}~${DIST_TAG}"
+# A SemVer prerelease sorts below its final release. Only Debian's tilde
+# has that ordering. Hyphens in build metadata are unrelated.
+upstream_version="${version}"
+if [[ "${version%%+*}" == *-* ]]; then
+    upstream_version="${version/-/\~}"
+fi
+deb_version="${upstream_version}-${DEB_REVISION}~${DIST_TAG}"
 
 echo "==> ${PKG} ${deb_version} (${arch})"
 echo "    $(rustc --version)"

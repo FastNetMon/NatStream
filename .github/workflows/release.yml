@@ -92,7 +92,7 @@ jobs:
           fi
 
           # 0.2.0-rc1 and friends are published as pre-releases.
-          case "${version}" in
+          case "${version%%+*}" in
             *-*) prerelease=true ;;
             *)   prerelease=false ;;
           esac
