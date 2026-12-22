@@ -88,21 +88,14 @@ fn next_attr<'a>(data: &mut &'a [u8]) -> Option<(u16, &'a [u8])> {
     let kind = read_u16(&header[2..]) & NLA_TYPE_MASK;
     let payload = data.get(NLA_HDRLEN..len)?;
     // Padding after the final payload need not be included in its parent.
-    *data = data.get(nla_align(len)..).unwrap_or_default();
+    *data = &data[nla_align(len).min(data.len())..];
     Some((kind, payload))
 }
 
 /// Parse the NLA attribute tree within a single conntrack message.
 fn parse_nla_tree(nat_event: NatEventType, mut data: &[u8]) -> Option<ConntrackEvent> {
-    let mut src_ip = Ipv4Addr::UNSPECIFIED;
-    let mut dst_ip = Ipv4Addr::UNSPECIFIED;
-    let mut protocol: u8 = 0;
-    let mut src_port: u16 = 0;
-    let mut dst_port: u16 = 0;
-    let mut post_nat_src_ip = Ipv4Addr::UNSPECIFIED;
-    let mut post_nat_src_port: u16 = 0;
-    let mut post_nat_dst_ip = Ipv4Addr::UNSPECIFIED;
-    let mut post_nat_dst_port: u16 = 0;
+    let mut orig = None;
+    let mut reply = None;
     let mut status: u32 = 0;
     let mut orig_bytes: u64 = 0;
     let mut orig_packets: u64 = 0;
@@ -111,45 +104,14 @@ fn parse_nla_tree(nat_event: NatEventType, mut data: &[u8]) -> Option<ConntrackE
     let mut event_time_ns = None;
     let mut flow_start_ns: Option<u64> = None;
     let mut flow_end_ns: Option<u64> = None;
-    let mut has_status = false;
 
     while !data.is_empty() {
         let (nla_type, payload) = next_attr(&mut data)?;
         match nla_type {
-            CTA_TUPLE_ORIG => {
-                parse_tuple(
-                    payload,
-                    &mut src_ip,
-                    &mut dst_ip,
-                    &mut protocol,
-                    &mut src_port,
-                    &mut dst_port,
-                )?;
-            }
-            CTA_TUPLE_REPLY => {
-                // The reply tuple is the original tuple with both translations
-                // applied and the direction swapped: its source is what the
-                // destination was rewritten to, and its destination is what the
-                // source was rewritten to. Either half is unchanged when that
-                // direction is not translated.
-                // The reply tuple repeats the original's protocol; parse_tuple
-                // needs somewhere to put it, and we have it already.
-                let mut repeated_proto: u8 = 0;
-                parse_tuple(
-                    payload,
-                    &mut post_nat_dst_ip,
-                    &mut post_nat_src_ip,
-                    &mut repeated_proto,
-                    &mut post_nat_dst_port,
-                    &mut post_nat_src_port,
-                )?;
-            }
-            CTA_STATUS => {
-                if payload.len() >= 4 {
-                    status = read_u32_be(payload);
-                    has_status = true;
-                }
-            }
+            // Defer parsing the nested tuples until we know this is NAT.
+            CTA_TUPLE_ORIG => orig = Some(payload),
+            CTA_TUPLE_REPLY => reply = Some(payload),
+            CTA_STATUS if payload.len() == 4 => status = read_u32_be(payload),
             CTA_COUNTERS_ORIG => {
                 parse_counters(payload, &mut orig_bytes, &mut orig_packets)?;
             }
@@ -167,22 +129,30 @@ fn parse_nla_tree(nat_event: NatEventType, mut data: &[u8]) -> Option<ConntrackE
     }
 
     // Filter: must have status with NAT bits set
-    if !has_status || (status & IPS_NAT_MASK) == 0 {
+    if (status & IPS_NAT_MASK) == 0 {
         debug!("Skipping non-NAT event (status=0x{status:08x})");
+        return None;
+    }
+
+    let orig = parse_tuple(orig?)?;
+    let reply = parse_tuple(reply?)?;
+    if orig.protocol != reply.protocol {
         return None;
     }
 
     Some(ConntrackEvent {
         nat_event,
-        protocol,
-        src_ip,
-        dst_ip,
-        src_port,
-        dst_port,
-        post_nat_src_ip,
-        post_nat_src_port,
-        post_nat_dst_ip,
-        post_nat_dst_port,
+        protocol: orig.protocol,
+        src_ip: orig.src_ip,
+        dst_ip: orig.dst_ip,
+        src_port: orig.src_port,
+        dst_port: orig.dst_port,
+        // The kernel's reply tuple has both translations applied and the
+        // direction reversed. An untranslated endpoint remains unchanged.
+        post_nat_src_ip: reply.dst_ip,
+        post_nat_src_port: reply.dst_port,
+        post_nat_dst_ip: reply.src_ip,
+        post_nat_dst_port: reply.src_port,
         orig_bytes,
         orig_packets,
         reply_bytes,
@@ -193,64 +163,78 @@ fn parse_nla_tree(nat_event: NatEventType, mut data: &[u8]) -> Option<ConntrackE
     })
 }
 
-/// Parse a `CTA_TUPLE` (ORIG or REPLY) nested attribute.
-fn parse_tuple(
-    mut data: &[u8],
-    src_ip: &mut Ipv4Addr,
-    dst_ip: &mut Ipv4Addr,
-    protocol: &mut u8,
-    src_port: &mut u16,
-    dst_port: &mut u16,
-) -> Option<()> {
-    while !data.is_empty() {
-        let (nla_type, payload) = next_attr(&mut data)?;
-        match nla_type {
-            CTA_TUPLE_IP => {
-                parse_tuple_ip(payload, src_ip, dst_ip)?;
-            }
-            CTA_TUPLE_PROTO => {
-                parse_tuple_proto(payload, protocol, src_port, dst_port)?;
-            }
-            _ => {}
-        }
-    }
-    Some(())
+struct Tuple {
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    protocol: u8,
+    src_port: u16,
+    dst_port: u16,
 }
 
-/// Parse `CTA_TUPLE_IP` nested attributes.
-fn parse_tuple_ip(mut data: &[u8], src_ip: &mut Ipv4Addr, dst_ip: &mut Ipv4Addr) -> Option<()> {
+fn parse_tuple(mut data: &[u8]) -> Option<Tuple> {
+    let mut addresses = None;
+    let mut transport = None;
     while !data.is_empty() {
-        let (nla_type, payload) = next_attr(&mut data)?;
-        match nla_type {
-            CTA_IP_V4_SRC if payload.len() >= 4 => {
-                *src_ip = Ipv4Addr::new(payload[0], payload[1], payload[2], payload[3]);
-            }
-            CTA_IP_V4_DST if payload.len() >= 4 => {
-                *dst_ip = Ipv4Addr::new(payload[0], payload[1], payload[2], payload[3]);
-            }
+        let (kind, payload) = next_attr(&mut data)?;
+        match kind {
+            CTA_TUPLE_IP => addresses = Some(payload),
+            CTA_TUPLE_PROTO => transport = Some(payload),
             _ => {}
         }
     }
-    Some(())
+    let (src_ip, dst_ip) = parse_tuple_ip(addresses?)?;
+    let (protocol, src_port, dst_port) = parse_tuple_proto(transport?)?;
+    Some(Tuple {
+        src_ip,
+        dst_ip,
+        protocol,
+        src_port,
+        dst_port,
+    })
 }
 
-/// Parse `CTA_TUPLE_PROTO` nested attributes.
-fn parse_tuple_proto(
-    mut data: &[u8],
-    protocol: &mut u8,
-    src_port: &mut u16,
-    dst_port: &mut u16,
-) -> Option<()> {
+fn parse_tuple_ip(mut data: &[u8]) -> Option<(Ipv4Addr, Ipv4Addr)> {
+    let mut src = None;
+    let mut dst = None;
     while !data.is_empty() {
-        let (nla_type, payload) = next_attr(&mut data)?;
-        match nla_type {
-            CTA_PROTO_NUM if !payload.is_empty() => *protocol = payload[0],
-            CTA_PROTO_SRC_PORT if payload.len() >= 2 => *src_port = read_u16_be(payload),
-            CTA_PROTO_DST_PORT if payload.len() >= 2 => *dst_port = read_u16_be(payload),
+        let (kind, payload) = next_attr(&mut data)?;
+        match kind {
+            CTA_IP_V4_SRC => src = Some(<[u8; 4]>::try_from(payload).ok()?),
+            CTA_IP_V4_DST => dst = Some(<[u8; 4]>::try_from(payload).ok()?),
             _ => {}
         }
     }
-    Some(())
+    Some((Ipv4Addr::from(src?), Ipv4Addr::from(dst?)))
+}
+
+fn parse_tuple_proto(mut data: &[u8]) -> Option<(u8, u16, u16)> {
+    let mut protocol = None;
+    let mut src = None;
+    let mut dst = None;
+    while !data.is_empty() {
+        let (kind, payload) = next_attr(&mut data)?;
+        match kind {
+            CTA_PROTO_NUM if payload.len() == 1 => protocol = Some(payload[0]),
+            CTA_PROTO_SRC_PORT => src = Some(u16::from_be_bytes(payload.try_into().ok()?)),
+            CTA_PROTO_DST_PORT => dst = Some(u16::from_be_bytes(payload.try_into().ok()?)),
+            _ => {}
+        }
+    }
+    let protocol = protocol?;
+    let needs_ports = matches!(
+        i32::from(protocol),
+        libc::IPPROTO_TCP
+            | libc::IPPROTO_UDP
+            | libc::IPPROTO_SCTP
+            | libc::IPPROTO_DCCP
+            | libc::IPPROTO_UDPLITE
+    );
+    match (src, dst) {
+        (Some(src), Some(dst)) => Some((protocol, src, dst)),
+        // Protocols such as ICMP have no transport ports.
+        (None, None) if !needs_ports => Some((protocol, 0, 0)),
+        _ => None,
+    }
 }
 
 /// Parse `CTA_COUNTERS` nested attributes.
@@ -301,11 +285,6 @@ fn read_u16(data: &[u8]) -> u16 {
 #[inline]
 fn read_u32(data: &[u8]) -> u32 {
     u32::from_ne_bytes([data[0], data[1], data[2], data[3]])
-}
-
-#[inline]
-fn read_u16_be(data: &[u8]) -> u16 {
-    u16::from_be_bytes([data[0], data[1]])
 }
 
 #[inline]
@@ -543,16 +522,11 @@ mod tests {
         let buf = ct_event(
             IPCTNL_MSG_CT_NEW,
             NFPROTO_IPV4,
-            &[tuple(
-                CTA_TUPLE_ORIG,
-                [10, 0, 0, 1],
-                [10, 0, 0, 2],
-                6,
-                1000,
-                2000,
-            )],
+            &[
+                tuple(CTA_TUPLE_ORIG, [10, 0, 0, 1], [10, 0, 0, 2], 6, 1000, 2000),
+                tuple(CTA_TUPLE_REPLY, [10, 0, 0, 2], [10, 0, 0, 1], 6, 2000, 1000),
+            ],
         );
-
         assert!(parse(&buf).is_empty());
     }
 
@@ -578,28 +552,15 @@ mod tests {
     fn other_nfnetlink_subsystems_are_ignored() {
         // Subsystem 2 is the expectation table; its message type 0 would
         // otherwise look like IPCTNL_MSG_CT_NEW.
-        let subsys_ctnetlink_exp: u16 = 2;
-        let exp_msg_new: u16 = 0;
-        let buf = message(
-            (subsys_ctnetlink_exp << 8) | exp_msg_new,
-            NFPROTO_IPV4,
-            &[
-                tuple(CTA_TUPLE_ORIG, [10, 0, 0, 1], [10, 0, 0, 2], 6, 1000, 2000),
-                attr(CTA_STATUS, &IPS_SRC_NAT.to_be_bytes()),
-            ],
-        );
-
+        let mut buf = snat_event();
+        buf[4..6].copy_from_slice(&(2u16 << 8).to_ne_bytes());
         assert!(parse(&buf).is_empty());
     }
 
     #[test]
     fn non_ipv4_events_are_skipped() {
-        let buf = ct_event(
-            IPCTNL_MSG_CT_NEW,
-            NFPROTO_IPV6,
-            &[attr(CTA_STATUS, &IPS_SRC_NAT.to_be_bytes())],
-        );
-
+        let mut buf = snat_event();
+        buf[NLMSG_HDRLEN] = NFPROTO_IPV6;
         assert!(parse(&buf).is_empty());
     }
 
@@ -668,30 +629,84 @@ mod tests {
         }
     }
 
-    #[test]
-    fn attributes_with_short_payloads_are_ignored() {
-        let buf = ct_event(
-            IPCTNL_MSG_CT_NEW,
-            NFPROTO_IPV4,
+    fn tuple_with_proto(kind: u16, src: &[u8], proto: &[Vec<u8>]) -> Vec<u8> {
+        nested(
+            kind,
             &[
                 nested(
-                    CTA_TUPLE_ORIG,
-                    &[nested(
-                        CTA_TUPLE_IP,
-                        &[
-                            attr(CTA_IP_V4_SRC, &[10, 0]),
-                            attr(CTA_IP_V4_DST, &[10, 0, 0, 2]),
-                        ],
-                    )],
+                    CTA_TUPLE_IP,
+                    &[
+                        attr(CTA_IP_V4_SRC, src),
+                        attr(CTA_IP_V4_DST, &[10, 0, 0, 2]),
+                    ],
                 ),
-                attr(CTA_STATUS, &IPS_SRC_NAT.to_be_bytes()),
+                nested(CTA_TUPLE_PROTO, proto),
             ],
-        );
+        )
+    }
 
-        let events = parse(&buf);
-        assert_eq!(events.len(), 1);
-        // The truncated source address is left at its default, not read past.
-        assert_eq!(events[0].src_ip, Ipv4Addr::UNSPECIFIED);
-        assert_eq!(events[0].dst_ip, Ipv4Addr::new(10, 0, 0, 2));
+    #[test]
+    fn incomplete_or_inconsistent_tuples_cannot_create_zero_filled_records() {
+        let status = attr(CTA_STATUS, &IPS_SRC_NAT.to_be_bytes());
+        let orig = tuple(CTA_TUPLE_ORIG, [10, 0, 0, 1], [10, 0, 0, 2], 6, 1000, 80);
+        let reply = |protocol| {
+            tuple(
+                CTA_TUPLE_REPLY,
+                [10, 0, 0, 2],
+                [203, 0, 113, 9],
+                protocol,
+                80,
+                2000,
+            )
+        };
+        let proto = [
+            attr(CTA_PROTO_NUM, &[6]),
+            attr(CTA_PROTO_SRC_PORT, &1000u16.to_be_bytes()),
+            attr(CTA_PROTO_DST_PORT, &80u16.to_be_bytes()),
+        ];
+        let source = [10, 0, 0, 1];
+        let partial =
+            |ip: &[u8], transport: &[Vec<u8>]| tuple_with_proto(CTA_TUPLE_ORIG, ip, transport);
+        for mut attrs in [
+            vec![],
+            vec![orig.clone()],
+            vec![reply(6)],
+            vec![orig, reply(17)],
+            vec![partial(&source[..2], &proto), reply(6)],
+            vec![partial(&source, &proto[1..]), reply(6)],
+            vec![partial(&source, &proto[..1]), reply(6)],
+            vec![partial(&source, &proto[..2]), reply(6)],
+        ] {
+            attrs.push(status.clone());
+            let msg = ct_event(IPCTNL_MSG_CT_NEW, NFPROTO_IPV4, &attrs);
+            assert!(parse(&msg).is_empty());
+        }
+    }
+
+    #[test]
+    fn portless_protocols_and_explicit_port_zero_are_valid() {
+        for protocol in [1, 17, 47] {
+            let mut proto = vec![attr(CTA_PROTO_NUM, &[protocol])];
+            if protocol == 17 {
+                proto.push(attr(CTA_PROTO_SRC_PORT, &[0, 0]));
+                proto.push(attr(CTA_PROTO_DST_PORT, &[0, 0]));
+            }
+            let msg = ct_event(
+                IPCTNL_MSG_CT_NEW,
+                NFPROTO_IPV4,
+                &[
+                    tuple_with_proto(CTA_TUPLE_ORIG, &[10, 0, 0, 1], &proto),
+                    tuple_with_proto(CTA_TUPLE_REPLY, &[10, 0, 0, 2], &proto),
+                    attr(CTA_STATUS, &IPS_SRC_NAT.to_be_bytes()),
+                    // An empty top-level pad can share the status attribute ID.
+                    attr(CTA_STATUS, &[]),
+                ],
+            );
+            let events = parse(&msg);
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].protocol, protocol);
+            assert_eq!(events[0].src_port, 0);
+            assert_eq!(events[0].post_nat_src_port, 0);
+        }
     }
 }
