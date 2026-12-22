@@ -8,7 +8,7 @@ installing and running it, see [README.md](README.md).
 - Linux (Netlink netfilter API required)
 - Rust 1.85+ (project uses edition 2024)
 - Docker, for building `.deb` packages
-- `CAP_NET_ADMIN` (or root) to run the daemon or the end-to-end tests
+- `CAP_NET_ADMIN` in the network namespace the daemon monitors
 
 ## Build
 
@@ -27,6 +27,21 @@ treats warnings as errors with `cargo clippy --all-targets -- -D warnings`. The
 casts that a wire format necessarily makes are annotated where they are, with
 the bound that makes each one safe; the few places where the layout of the
 source is doing the explaining carry `#[rustfmt::skip]`.
+
+### Testing with real conntrack events
+
+The test harness creates a user and network namespace for each case.
+Run it as a regular user on a Linux host that allows unprivileged user
+namespaces and has Python 3, `unshare`, `ip`, and `nft`. The kernel must
+provide conntrack, netlink events and nftables NAT support. Load any
+required modules on the host first.
+
+```bash
+cargo test --locked --test e2e_netns -- --ignored --nocapture
+```
+
+The harness skips hosts that fail its prerequisite checks. Set
+`E2E_REQUIRE=1` to make a skip fail the test, as in CI.
 
 ## Packaging
 
@@ -97,11 +112,16 @@ cargo build --release
 ./tests/e2e/run-netns.sh --throughput
 ```
 
-It creates tens of thousands of NAT sessions in a namespace, tears them all
-down, and reports what was offered, what the kernel had to drop because the
-exporter did not drain its socket in time, and what the collector received.
-The netlink drop count is the one that answers the question — records received
-is a floor, since a Python collector on loopback is the slower end.
+The load test uses an nftables `notrack` rule for packets sent to the
+local collector. This keeps the exporter's own UDP connection out of the
+event count. If you override `--settle`, allow more than 10 seconds for
+the exporter to sample netlink drops after the last deletion.
+
+By default the test sends 20,000 datagrams, counts distinct sessions in
+the conntrack table, then flushes the table. The event rate includes both
+creation and teardown. Netlink drops show when the exporter could not
+drain its socket in time. The Python collector can also lose datagrams,
+so the number of records it receives is a lower bound.
 
 Treat it as a sizing exercise rather than a regression gate: the load is an
 instantaneous burst, harsher than real traffic, and the result moves with the
