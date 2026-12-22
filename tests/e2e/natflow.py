@@ -36,6 +36,7 @@ IPV4_UDP_OVERHEAD = 28
 
 # Short enough to observe a retransmit without stretching the test out.
 TEMPLATE_INTERVAL = 2
+STARTUP_TEMPLATES = {"ipfix": 2, "netflow9": 1}
 
 FIELDS_PER_PROFILE = {
     "ipfix": {"full": 17, "nat-source": 15, "flow-only": 11},
@@ -262,18 +263,21 @@ def verify_export(collector, client_port, arrived, protocol, profile,
           f"record is {template.record_size}B, expected {expected_size}B "
           f"for {protocol}")
 
-    # A collector that ages templates out must be refreshed, so the template is
-    # retransmitted rather than sent once at startup — and on a message of its
-    # own, since the flow is long over by now.
+    # Each startup template precedes any data. Also require a later refresh
+    # so the extra IPFIX copy cannot mask a broken idle timer.
+    copies = STARTUP_TEMPLATES[protocol]
+    initial = collector.messages[:copies]
+    check(len(initial) == copies and all(m.templates and not m.records for m in initial),
+          f"expected {copies} standalone templates before the first record{context}")
     collector.collect_until(
-        lambda c: sum(1 for m in c.messages if m.templates) >= 2,
+        lambda c: sum(1 for m in c.messages if m.templates) > copies,
         TEMPLATE_INTERVAL * 3)
 
     template_messages = [m for m in collector.messages if m.templates]
-    check(len(template_messages) >= 2,
+    check(len(template_messages) > copies,
           f"the template was sent {len(template_messages)} time(s) in "
           f"{TEMPLATE_INTERVAL * 3}s; it must be retransmitted{context}")
-    check(any(not m.records for m in template_messages[1:]),
+    check(any(not m.records for m in template_messages[copies:]),
           f"no template was retransmitted on its own message, so an idle "
           f"exporter would never refresh one{context}")
 
@@ -345,7 +349,11 @@ def verify_export(collector, client_port, arrived, protocol, profile,
 
     # ---- The transport ----
     expected_version = 10 if protocol == "ipfix" else 9
+    expected_sequence = 0
     for message in collector.messages:
+        check(message.sequence_number == expected_sequence,
+              f"sequence number {message.sequence_number}, expected {expected_sequence}")
+        expected_sequence += len(message.records) if protocol == "ipfix" else 1
         check(message.version == expected_version,
               f"a message claimed version {message.version}, "
               f"expected {expected_version}")

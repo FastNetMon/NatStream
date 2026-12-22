@@ -27,6 +27,7 @@ from natflow import (  # noqa: E402
     COLLECTOR_PORT,
     REAL_IP,
     REAL_PORT,
+    STARTUP_TEMPLATES,
     TEMPLATE_INTERVAL,
     VIRTUAL_IP,
     VIRTUAL_PORT,
@@ -140,7 +141,7 @@ def verify_path_mtu(collector, mirror, mtu):
           f"{[len(p) for p in packets]}", flush=True)
 
 
-def verify_busy_timers(collector):
+def verify_busy_timers(collector, protocol):
     """Keep netlink readable without filling the partial NAT message."""
     check(collector.collect_until(lambda c: bool(c.templates), 5),
           "the startup template never arrived")
@@ -156,13 +157,13 @@ def verify_busy_timers(collector):
             collector.collect_until(lambda _: False, 0.015)
             if collector.records and first_seen is None:
                 first_seen = time.monotonic() - started
-            if sum(bool(m.templates) for m in collector.messages) >= 2:
+            if sum(bool(m.templates) for m in collector.messages) > STARTUP_TEMPLATES[protocol]:
                 break
     check(first_seen is not None and first_seen < TEMPLATE_INTERVAL / 2,
           f"unrelated traffic delayed the partial message ({first_seen}s)")
     check([r["sourceTransportPort"] for r in collector.records] == [port],
           "the one NAT record was lost or duplicated")
-    check(sum(bool(m.templates) for m in collector.messages) >= 2,
+    check(sum(bool(m.templates) for m in collector.messages) > STARTUP_TEMPLATES[protocol],
           "continuous unrelated traffic prevented template refresh")
     print(f"ok: partial message after {first_seen:.3f}s and template refreshed "
           "during continuous non-NAT traffic", flush=True)
@@ -242,7 +243,7 @@ def main():
             verify_path_mtu(collector, mirror, args.mtu)
             return 0
         if args.busy:
-            verify_busy_timers(collector)
+            verify_busy_timers(collector, args.protocol)
             return 0
         if args.template_packets:
             verify_packet_refresh(collector, args.template_packets)

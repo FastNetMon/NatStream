@@ -109,7 +109,7 @@ impl Encoder {
         }
     }
 
-    fn protocol(&self) -> Protocol {
+    pub fn protocol(&self) -> Protocol {
         self.template.protocol
     }
 

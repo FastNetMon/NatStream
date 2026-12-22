@@ -330,6 +330,10 @@ the kernel copies every conntrack event once per instance.
 
 ## Notes
 
+- Before the first data record, IPFIX sends two standalone copies of the
+  template to reduce the risk of losing it over UDP
+  ([RFC 7011 §8.4](https://www.rfc-editor.org/rfc/rfc7011.html#section-8.4)).
+  NetFlow v9 sends one. Both protocols refresh the template while idle.
 - Partial data messages have a 100 ms flush deadline from their first record.
   Unrelated conntrack traffic cannot extend it or defer template refresh.
 - Uses only a small set of dependencies and manual encoding/parsing for hot-path efficiency.

@@ -206,6 +206,7 @@ fn run_worker(args: &Args, template: Template) -> Result<()> {
     // Slots for the batched receive, sized once and reused.
     let mut batch = ReceiveBatch::new(RECV_BATCH_SIZE, RECV_SLOT_SIZE);
 
+    exporter.send_startup_templates();
     info!("Listening for conntrack NAT events...");
 
     let stats_interval = Duration::from_secs(STATS_INTERVAL_SECS);
@@ -582,6 +583,20 @@ impl Exporter {
         }
     }
 
+    fn send_startup_templates(&mut self) {
+        // RFC 7011 section 8.4 recommends multiple separate copies before
+        // the first data. Neither copy advances the IPFIX record sequence.
+        self.send_template();
+        if self.encoder.protocol() == Protocol::Ipfix {
+            self.send_template();
+        }
+    }
+
+    fn send_template(&mut self) {
+        self.encoder.begin_message(true);
+        self.flush("template");
+    }
+
     fn send_due(&mut self, now: Instant) {
         let refresh = now >= self.next_template;
         if self
@@ -592,8 +607,7 @@ impl Exporter {
         }
         // A count-based refresh in the flush above already reset the timer.
         if now >= self.next_template {
-            self.encoder.begin_message(true);
-            self.flush("template");
+            self.send_template();
         }
     }
 
@@ -1307,7 +1321,7 @@ mod tests {
             Duration::from_secs(5),
             None,
         );
-        exporter.send_due(Instant::now());
+        exporter.send_startup_templates();
 
         let mut at_first = [0u8; 2048];
         let mut at_second = [0u8; 2048];
