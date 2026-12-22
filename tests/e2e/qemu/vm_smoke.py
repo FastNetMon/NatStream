@@ -61,7 +61,7 @@ def verify_package():
     """The paths and the install-time behaviour the README documents."""
     for path in (
         "/usr/sbin/natstream",
-        "/lib/systemd/system/natstream.service",
+        "/usr/lib/systemd/system/natstream.service",
         DEFAULTS,
     ):
         check(os.path.exists(path), f"the package did not install {path}")

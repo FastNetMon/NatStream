@@ -28,7 +28,7 @@ workflow runs, so a locally built package is the packaged one. See
 | Path | |
 |---|---|
 | `/usr/sbin/natstream` | the daemon |
-| `/lib/systemd/system/natstream.service` | the service unit |
+| `/usr/lib/systemd/system/natstream.service` | the service unit |
 | `/etc/default/natstream` | configuration (a dpkg conffile) |
 
 Installing does **not** enable or start the service, because it has no useful

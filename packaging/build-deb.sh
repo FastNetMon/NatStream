@@ -36,7 +36,7 @@ trap 'rm -rf "${stage}" "${depdir}"' EXIT
 install -D -m 0755 "${binary}"                              "${stage}/usr/sbin/${BIN}"
 strip --strip-unneeded "${stage}/usr/sbin/${BIN}"
 
-install -D -m 0644 "packaging/systemd/${PKG}.service"       "${stage}/lib/systemd/system/${PKG}.service"
+install -D -m 0644 "packaging/systemd/${PKG}.service"       "${stage}/usr/lib/systemd/system/${PKG}.service"
 install -D -m 0644 "packaging/default/${PKG}"               "${stage}/etc/default/${PKG}"
 install -D -m 0644 README.md                                "${stage}/usr/share/doc/${PKG}/README.md"
 
