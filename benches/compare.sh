@@ -74,6 +74,20 @@ run_benchmarks() {
     (cd "$ROOT" && cargo bench --locked --bench "$BENCH" -- "${arguments[@]}" "${EXTRA[@]+"${EXTRA[@]}"}")
 }
 
+validate_threshold() {
+    python3 - "$THRESHOLD" <<'PYTHON'
+import math
+import sys
+
+try:
+    value = float(sys.argv[1])
+except ValueError:
+    sys.exit("error: --threshold needs a percentage")
+if not math.isfinite(value) or value < 0:
+    sys.exit("error: --threshold must be finite and nonnegative")
+PYTHON
+}
+
 # Criterion writes the comparison to change/estimates.json for every benchmark
 # it ran, and leaves the previous run's behind for every one it did not. Only
 # the files written since `marker` belong to this run — without that, a
@@ -169,6 +183,7 @@ main() {
             echo "      $0 --against $NAME" >&2
             ;;
         against)
+            validate_threshold
             if ! list_baselines | grep -Fx -- "$NAME" >/dev/null; then
                 die "no baseline called '$NAME' (see --list, or create one with --save $NAME)"
             fi
