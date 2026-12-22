@@ -20,7 +20,9 @@ deb_version="${version}-${DEB_REVISION}~${DIST_TAG}"
 
 echo "==> ${PKG} ${deb_version} (${arch})"
 echo "    $(rustc --version)"
-echo "    $(. /etc/os-release 2>/dev/null && echo "${PRETTY_NAME}")"
+# shellcheck source=/dev/null
+. /etc/os-release
+echo "    ${PRETTY_NAME}"
 
 # The source is mounted read-only, so the build tree lives in the cache mount.
 cd "${SRC_DIR}"
@@ -39,6 +41,20 @@ strip --strip-unneeded "${stage}/usr/sbin/${BIN}"
 install -D -m 0644 "packaging/systemd/${PKG}.service"       "${stage}/usr/lib/systemd/system/${PKG}.service"
 install -D -m 0644 "packaging/default/${PKG}"               "${stage}/etc/default/${PKG}"
 install -D -m 0644 README.md                                "${stage}/usr/share/doc/${PKG}/README.md"
+
+# The package version varies by distribution and Debian revision. Generate
+# the corresponding entry from the same metadata as the control file.
+changelog_date=$(LC_ALL=C date -Ru --date="@${SOURCE_DATE_EPOCH:-$(date +%s)}")
+cat > "${depdir}/changelog" <<EOF
+${PKG} (${deb_version}) ${VERSION_CODENAME}; urgency=medium
+
+  * Package NatStream ${version} for ${DIST_TAG} with its systemd service
+    and editable collector configuration.
+
+ -- ${MAINTAINER}  ${changelog_date}
+EOF
+gzip -9n < "${depdir}/changelog" > "${stage}/usr/share/doc/${PKG}/changelog.Debian.gz"
+chmod 0644 "${stage}/usr/share/doc/${PKG}/changelog.Debian.gz"
 
 # The licence in full, and the copyright notice naming its holder.
 install -D -m 0644 LICENSE                                  "${stage}/usr/share/doc/${PKG}/LICENSE"

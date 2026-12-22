@@ -62,6 +62,7 @@ def verify_package():
     for path in (
         "/usr/sbin/natstream",
         "/usr/lib/systemd/system/natstream.service",
+        "/usr/share/doc/natstream/changelog.Debian.gz",
         DEFAULTS,
     ):
         check(os.path.exists(path), f"the package did not install {path}")
