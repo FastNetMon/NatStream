@@ -132,6 +132,9 @@ fn main() -> Result<()> {
 fn validate_config(args: &Args) -> Result<Template> {
     // Validate the configuration before touching anything on the system, so a
     // bad flag is reported as a bad flag rather than as whatever fails next.
+    if let Some(addr) = args.collector.iter().find(|addr| addr.port() == 0) {
+        anyhow::bail!("--collector {addr} requires a nonzero destination port");
+    }
     if args.template_interval == 0 {
         anyhow::bail!("--template-interval must be at least 1 second");
     }

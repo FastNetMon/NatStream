@@ -132,6 +132,15 @@ fn a_collector_without_a_port_is_refused() {
 }
 
 #[test]
+fn a_zero_destination_port_is_refused_even_in_a_list() {
+    for collector in ["127.0.0.1:0", "127.0.0.1:4739,[::1]:0"] {
+        let stderr = expect_refused(&["--collector", collector]);
+        assert!(stderr.contains("nonzero destination port"), "{stderr}");
+        assert!(!stderr.contains("Starting natstream"), "{stderr}");
+    }
+}
+
+#[test]
 fn an_unsupported_protocol_is_refused() {
     let stderr = expect_refused(&["-c", "127.0.0.1:4739", "--protocol", "netflow5"]);
     assert!(
