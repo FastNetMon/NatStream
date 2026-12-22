@@ -5,8 +5,13 @@ PKG=natstream
 
 case "$1" in
     remove|purge)
+        # Clean up enablement links even when the target system is offline.
+        if [ "$1" = "purge" ]; then
+            deb-systemd-helper purge "${PKG}.service" >/dev/null || true
+        else
+            deb-systemd-helper disable "${PKG}.service" >/dev/null || true
+        fi
         if [ -d /run/systemd/system ]; then
-            systemctl disable "${PKG}.service" >/dev/null 2>&1 || true
             systemctl daemon-reload >/dev/null 2>&1 || true
         fi
         ;;

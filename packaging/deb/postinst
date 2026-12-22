@@ -4,6 +4,8 @@ set -e
 PKG=natstream
 
 if [ "$1" = "configure" ]; then
+    # Record the links for removal without enabling a fresh installation.
+    deb-systemd-helper update-state "${PKG}.service" >/dev/null || true
     if [ -d /run/systemd/system ]; then
         systemctl daemon-reload >/dev/null 2>&1 || true
         # Restart on upgrade, but only if the admin had it running.
