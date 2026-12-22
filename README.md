@@ -318,15 +318,14 @@ that every collector decodes without any NAT support at all.
 
 **Can one instance feed two collectors?** Yes — pass `--collector` more than
 once, or one comma-separated list, and every message goes to all of them. The
-records are encoded once and only the `send()` repeats, so a second collector
-costs one more syscall per message, not a second copy of the work. Each
-collector gets its own socket, so a mixed list of IPv4 and IPv6 endpoints is
-fine and an address that is unreachable at startup fails startup rather than
-being discovered later in the logs. What one instance cannot do is speak two
-*protocols*: the protocol, profile and counter width are fixed for the whole
-process, so IPFIX to one collector and NetFlow v9 to another still means two
-instances — and then each is an independent netlink multicast subscriber, so
-the kernel copies every conntrack event once per instance.
+exporter encodes each message once and calls `send()` per destination. Each
+collector gets its own nonblocking socket, so IPv4 and IPv6 endpoints can
+share a list. A missing local route can fail startup. Connecting a UDP socket
+cannot confirm that a collector is listening. The exporter counts local send
+errors, including a full send queue, and keeps sending to the other collectors.
+The protocol, profile and counter width are fixed per process. To send IPFIX
+to one collector and NetFlow v9 to another, run two instances. The kernel
+delivers a separate copy of each conntrack event to each instance.
 
 ## Notes
 

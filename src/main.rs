@@ -351,13 +351,9 @@ fn run_worker(args: &Args, template: Template) -> Result<()> {
     Ok(())
 }
 
-/// One export destination: where it is, the socket that reaches it, and the
-/// send failures seen on it.
-///
-/// A socket per collector rather than one shared socket: `connect()` reports an
-/// unreachable collector at startup rather than on every send, keeps the ICMP
-/// errors it surfaces attributable to a single destination, and lets a list
-/// mixing IPv4 and IPv6 collectors get a socket of the right family for each.
+/// Each collector gets a connected UDP socket of its own address family.
+/// Linux associates route information and asynchronous errors with this
+/// socket. A successful connect does not guarantee a listening peer.
 struct Collector {
     addr: SocketAddr,
     socket: UdpSocket,
@@ -374,6 +370,11 @@ impl Collector {
         socket
             .connect(addr)
             .with_context(|| format!("Failed to connect UDP socket to collector {addr}"))?;
+        // A full queue at one destination must not stall the other
+        // collectors, netlink ingestion or signal handling.
+        socket
+            .set_nonblocking(true)
+            .with_context(|| format!("Failed to make UDP socket nonblocking for {addr}"))?;
         // A path can shrink between MTU checks. Let Linux report EMSGSIZE
         // so the next batch can adapt without fragmenting the current one.
         let (level, option, mode) = if addr.is_ipv6() {
@@ -477,13 +478,8 @@ fn collector_endpoint(addr: SocketAddr) -> SocketAddr {
     }
 }
 
-/// Open a socket per collector, skipping any address already in the list: the
-/// same datagram sent twice to one collector is duplicated flow data, not
-/// redundancy.
-///
-/// Any collector that cannot be reached at all fails startup, rather than
-/// leaving an operator to discover from the logs that one of the destinations
-/// they configured never received anything.
+/// Open one socket per distinct endpoint. Fail startup if a socket or
+/// local route cannot be established.
 fn open_collectors(addrs: &[SocketAddr], send_buf: usize) -> Result<Vec<Collector>> {
     let mut collectors: Vec<Collector> = Vec::with_capacity(addrs.len());
     for addr in addrs.iter().copied().map(collector_endpoint) {
@@ -1373,6 +1369,16 @@ mod tests {
         assert_eq!(at_first[..first_len], at_second[..second_len]);
         assert!(first_len > 0);
         assert!(exporter.collectors.iter().all(|c| c.send_errors == 0));
+    }
+
+    #[test]
+    fn collector_backpressure_cannot_block_the_event_loop() {
+        let addr = "127.0.0.1:4739".parse().unwrap();
+        let collector = Collector::open(addr, DEFAULT_SEND_BUF_SIZE).unwrap();
+        // SAFETY: F_GETFL only reads the open socket's status flags.
+        let flags = unsafe { libc::fcntl(collector.socket.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert_ne!(flags & libc::O_NONBLOCK, 0);
     }
 
     /// The per-collector counters exist so the stats line can say which
