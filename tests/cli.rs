@@ -101,6 +101,12 @@ fn a_zero_template_interval_is_refused() {
 }
 
 #[test]
+fn a_zero_packet_refresh_interval_is_refused() {
+    let stderr = expect_refused(&["-c", "127.0.0.1:4739", "--template-packets", "0"]);
+    assert!(stderr.contains("--template-packets"), "{stderr}");
+}
+
+#[test]
 fn an_interval_that_would_overflow_the_poll_deadline_is_refused() {
     let stderr = expect_refused(&[
         "-c",
@@ -220,6 +226,7 @@ fn help_lists_every_documented_option() {
         "--counter-width",
         "--template-id",
         "--template-interval",
+        "--template-packets",
         "--domain-id",
         "--recv-buf",
         "--send-buf",

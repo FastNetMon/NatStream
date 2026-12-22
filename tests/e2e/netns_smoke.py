@@ -140,6 +140,22 @@ def verify_busy_timers(collector):
           "during continuous non-NAT traffic", flush=True)
 
 
+def verify_packet_refresh(collector, interval):
+    """Force one data packet per flow and check two complete refresh cycles."""
+    check(collector.collect_until(lambda c: bool(c.templates), 5),
+          "the startup template never arrived")
+    for number in range(1, 2 * interval + 1):
+        port = exchange_packets()
+        check(collector.collect_until(lambda c: len(c.records) == number, 3),
+              f"missing record for flow {number}")
+        packet = collector.messages[-1]
+        check(packet.records[0]["sourceTransportPort"] == port,
+              f"wrong record for flow {number}")
+        check(bool(packet.templates) == (number % interval == 0),
+              f"wrong template refresh at data packet {number}")
+    print(f"ok: template every {interval} export packet(s)", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exporter", required=True, help="path to the binary")
@@ -151,6 +167,8 @@ def main():
                         help="seconds to wait for the expected records")
     parser.add_argument("--busy", action="store_true",
                         help="exercise export timers under non-NAT traffic")
+    parser.add_argument("--template-packets", type=int, choices=[1, 2],
+                        help="exercise packet-count template refresh")
     parser.add_argument("--fanout", action="store_true",
                         help="export to a second collector as well, and check "
                              "both received the same records")
@@ -162,8 +180,10 @@ def main():
         "--protocol", args.protocol,
         "--profile", args.profile,
         "--counter-width", args.counter_width,
-        "--template-interval", str(TEMPLATE_INTERVAL),
+        "--template-interval", "60" if args.template_packets else str(TEMPLATE_INTERVAL),
     ]
+    if args.template_packets:
+        extra.extend(["--template-packets", str(args.template_packets)])
 
     with contextlib.ExitStack() as stack:
         collector = stack.enter_context(Collector(COLLECTOR_HOST, COLLECTOR_PORT))
@@ -186,6 +206,9 @@ def main():
 
         if args.busy:
             verify_busy_timers(collector)
+            return 0
+        if args.template_packets:
+            verify_packet_refresh(collector, args.template_packets)
             return 0
 
         client_port, arrived = collect_the_session(

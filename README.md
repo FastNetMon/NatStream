@@ -151,6 +151,9 @@ stderr, rather than the built-in supervisor.
 - `--counter-width <4|8>`: byte and packet counter width (default: `8`).
 - `--template-id <u16>`: template ID to advertise (default: `256`, minimum `256`).
 - `--template-interval <secs>` sets the template retransmission interval from 1 to 4,294,967,295 seconds (default 5).
+- `--template-packets <N>` also refreshes the template every N export packets
+  (disabled by default). With `--template-packets 1`, every data message
+  contains its template. Each refresh resets both the timer and packet count.
 - `--domain-id <u32>`: observation domain ID / NetFlow v9 source ID (default: `0`).
 - `--recv-buf <bytes>`: netlink receive buffer size (default: `4194304`).
 - `--send-buf <bytes>`: UDP send buffer size (default: `4194304`).

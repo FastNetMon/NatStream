@@ -22,6 +22,7 @@ COLLECTOR=
 #   --domain-id <n>                  observation domain / source ID
 #   --template-id <n>                template ID to advertise (default: 256)
 #   --template-interval <secs>       template retransmit period (default: 5)
+#   --template-packets <n>           also refresh every N export packets
 #   --no-sysctl                      do not touch the nf_conntrack sysctls
 #   -v                               debug logging
 #

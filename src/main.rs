@@ -2,6 +2,7 @@ use std::ffi::CString;
 use std::fs;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::num::NonZeroU32;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -95,6 +96,10 @@ struct Args {
     #[arg(long, default_value_t = export::elements::DEFAULT_TEMPLATE_INTERVAL_SECS)]
     template_interval: u32,
 
+    /// Also refresh the template every N export packets (default: time only)
+    #[arg(long, value_name = "N")]
+    template_packets: Option<NonZeroU32>,
+
     /// Enable verbose (debug) logging
     #[arg(short, long)]
     verbose: bool,
@@ -182,6 +187,7 @@ fn run_worker(args: &Args, template: Template) -> Result<()> {
         Encoder::new(args.domain_id, template),
         collectors,
         Duration::from_secs(u64::from(args.template_interval)),
+        args.template_packets,
     );
 
     let mut last_stats_time = Instant::now();
@@ -330,7 +336,9 @@ fn run_worker(args: &Args, template: Template) -> Result<()> {
         }
     }
 
-    exporter.flush("shutdown");
+    if exporter.flush_deadline.is_some() {
+        exporter.flush("shutdown");
+    }
 
     info!("Worker shutting down.");
     Ok(())
@@ -437,17 +445,25 @@ struct Exporter {
     flush_deadline: Option<Instant>,
     next_template: Instant,
     template_interval: Duration,
+    template_packets: Option<NonZeroU32>,
+    packets_since_template: u32,
 }
 
 impl Exporter {
-    fn new(mut encoder: Encoder, collectors: Vec<Collector>, template_interval: Duration) -> Self {
-        encoder.begin_message(false);
+    fn new(
+        encoder: Encoder,
+        collectors: Vec<Collector>,
+        template_interval: Duration,
+        template_packets: Option<NonZeroU32>,
+    ) -> Self {
         Self {
             encoder,
             collectors,
             flush_deadline: None,
             next_template: Instant::now(),
             template_interval,
+            template_packets,
+            packets_since_template: 0,
         }
     }
 
@@ -456,16 +472,27 @@ impl Exporter {
             .map_or(self.next_template, |flush| flush.min(self.next_template))
     }
 
+    fn begin_data(&mut self) {
+        // RFC 3954 section 7 counts export packets, including a packet that
+        // carries both the refreshed template and its data.
+        let refresh = self
+            .template_packets
+            .is_some_and(|limit| self.packets_since_template >= limit.get() - 1);
+        self.encoder.begin_message(refresh);
+        self.flush_deadline = Some(Instant::now() + FLUSH_TIMEOUT);
+    }
+
     fn add_record(&mut self, event: &ConntrackEvent) {
+        if self.flush_deadline.is_none() {
+            self.begin_data();
+        }
         if !self.encoder.add_record(event) {
             self.flush("full");
+            self.begin_data();
             if !self.encoder.add_record(event) {
                 error!("BUG: failed to add record to fresh message");
-                return;
             }
         }
-        self.flush_deadline
-            .get_or_insert_with(|| Instant::now() + FLUSH_TIMEOUT);
     }
 
     fn send_due(&mut self, now: Instant) {
@@ -476,17 +503,21 @@ impl Exporter {
         {
             self.flush("flush");
         }
-        if refresh {
+        // A count-based refresh in the flush above already reset the timer.
+        if now >= self.next_template {
             self.encoder.begin_message(true);
             self.flush("template");
-            // Keep the timer advancing even if a destination failed.
-            self.next_template = now + self.template_interval;
         }
     }
 
     fn flush(&mut self, reason: &str) {
-        if !self.encoder.has_pending_output() {
-            return;
+        debug_assert!(self.encoder.has_pending_output());
+        if self.encoder.template_included() {
+            // Advance both triggers even if a send fails, to avoid spinning.
+            self.next_template = Instant::now() + self.template_interval;
+            self.packets_since_template = 0;
+        } else {
+            self.packets_since_template = self.packets_since_template.saturating_add(1);
         }
         // The message is encoded once; only the send() repeats per collector.
         let (data, count) = self.encoder.finalize();
@@ -502,7 +533,6 @@ impl Exporter {
                 }
             }
         }
-        self.encoder.begin_message(false);
         self.flush_deadline = None;
     }
 }
@@ -1041,6 +1071,7 @@ mod tests {
         assert_eq!(args.counter_width, 8);
         assert_eq!(args.template_id, 256);
         assert_eq!(args.template_interval, 5);
+        assert_eq!(args.template_packets, None);
         assert_eq!(args.domain_id, 0);
         assert_eq!(args.recv_buf, DEFAULT_RECV_BUF_SIZE);
         assert_eq!(args.send_buf, DEFAULT_SEND_BUF_SIZE);
@@ -1167,6 +1198,7 @@ mod tests {
             Encoder::new(0, template),
             collectors,
             Duration::from_secs(5),
+            None,
         );
         exporter.send_due(Instant::now());
 
@@ -1249,6 +1281,8 @@ mod tests {
             "300",
             "--template-interval",
             "60",
+            "--template-packets",
+            "20",
             "--domain-id",
             "100",
             "--recv-buf",
@@ -1265,6 +1299,7 @@ mod tests {
         assert_eq!(args.counter_width, 4);
         assert_eq!(args.template_id, 300);
         assert_eq!(args.template_interval, 60);
+        assert_eq!(args.template_packets, NonZeroU32::new(20));
         assert_eq!(args.domain_id, 100);
         assert_eq!(args.recv_buf, 8 * 1024 * 1024);
         assert_eq!(args.send_buf, 8 * 1024 * 1024);
