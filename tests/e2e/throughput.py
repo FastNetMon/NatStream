@@ -199,6 +199,17 @@ def main():
               file=sys.stderr, flush=True)
 
     setup_nat()
+    # Keep collector traffic out of the table. Otherwise the startup
+    # templates add a non-NAT entry, and flushing it during a burst can
+    # charge the exporter's own UDP events to the netlink drop count.
+    run("nft", "-f", "-", input=f"""
+        table ip load_test {{
+          chain output {{
+            type filter hook output priority raw; policy accept;
+            ip daddr {COLLECTOR_HOST} udp dport {COLLECTOR_PORT} notrack
+          }}
+        }}
+    """)
 
     extra = ["--protocol", args.protocol, "--profile", args.profile]
     if args.recv_buf is not None:
