@@ -35,6 +35,7 @@ import socket
 import sys
 import threading
 import time
+from concurrent.futures import ProcessPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -65,7 +66,7 @@ def worker_source_address(worker):
     return f"10.9.9.{20 + worker}"
 
 
-def send_sessions(worker, sessions, duration, results):
+def send_sessions(worker, sessions, duration):
     """Open a NAT'd session per ephemeral port, as fast as this process can."""
     source = worker_source_address(worker) if worker is not None else CLIENT_IP
     created = 0
@@ -81,7 +82,7 @@ def send_sessions(worker, sessions, duration, results):
             break
         finally:
             client.close()
-    results.put(created)
+    return created
 
 
 def generate_load(sessions, duration, workers):
@@ -112,27 +113,23 @@ def generate_load(sessions, duration, workers):
 
     try:
         if workers <= 1:
-            results = multiprocessing.Queue()
-            send_sessions(None, sessions, duration, results)
-            return results.get()
+            return send_sessions(None, sessions, duration)
 
         for worker in range(workers):
             run("ip", "addr", "add", f"{worker_source_address(worker)}/24",
-                "dev", "lo", check_exit=False)
+                "dev", "lo")
 
-        results = multiprocessing.Queue()
         each, extra = divmod(sessions, workers)
-        processes = [
-            multiprocessing.Process(target=send_sessions,
-                                    args=(worker, each + (worker < extra), duration, results))
-            for worker in range(workers)
-        ]
-        for process in processes:
-            process.start()
-        for process in processes:
-            process.join(timeout=duration + 30)
-
-        return sum(results.get() for _ in processes)
+        # The collector and drainer threads are already running. Start from
+        # a clean process and propagate worker failures to the test, including
+        # a worker that dies before it can return a result.
+        context = multiprocessing.get_context("forkserver")
+        with ProcessPoolExecutor(max_workers=workers, mp_context=context) as pool:
+            futures = [
+                pool.submit(send_sessions, worker, each + (worker < extra), duration)
+                for worker in range(workers)
+            ]
+            return sum(future.result() for future in futures)
     finally:
         stop.set()
         drainer.join(timeout=1)
