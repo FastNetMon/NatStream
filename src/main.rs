@@ -525,6 +525,7 @@ struct Exporter {
     template_interval: Duration,
     template_packets: Option<NonZeroU32>,
     packets_since_template: u32,
+    retry_template: bool,
 }
 
 impl Exporter {
@@ -542,6 +543,7 @@ impl Exporter {
             template_interval,
             template_packets,
             packets_since_template: 0,
+            retry_template: false,
         }
     }
 
@@ -566,7 +568,9 @@ impl Exporter {
         let refresh = self
             .template_packets
             .is_some_and(|limit| self.packets_since_template >= limit.get() - 1);
-        self.encoder.begin_message(refresh);
+        // On a local template send error the next data packet must carry
+        // its own template, even before either refresh threshold is due.
+        self.encoder.begin_message(refresh || self.retry_template);
         self.flush_deadline = Some(Instant::now() + FLUSH_TIMEOUT);
     }
 
@@ -613,7 +617,9 @@ impl Exporter {
 
     fn flush(&mut self, reason: &str) {
         debug_assert!(self.encoder.has_pending_output());
-        if self.encoder.template_included() {
+        let has_template = self.encoder.template_included();
+        if has_template {
+            self.retry_template = false;
             // Advance both triggers even if a send fails, to avoid spinning.
             self.next_template = Instant::now() + self.template_interval;
             self.packets_since_template = 0;
@@ -630,6 +636,7 @@ impl Exporter {
                     collector.addr
                 ),
                 Err(e) => {
+                    self.retry_template |= has_template;
                     mtu_changed |= e.raw_os_error() == Some(libc::EMSGSIZE);
                     collector.send_errors += 1;
                     warn!("sendto() to {} failed: {e}", collector.addr);
@@ -1291,6 +1298,37 @@ mod tests {
             collectors.iter().map(|c| c.addr).collect::<Vec<_>>(),
             vec![first, second]
         );
+    }
+
+    #[test]
+    fn a_failed_template_send_includes_the_template_in_the_next_packet() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = receiver.local_addr().unwrap();
+        // An unconnected socket makes send() fail deterministically.
+        let collector = Collector {
+            socket: UdpSocket::bind("127.0.0.1:0").unwrap(),
+            addr,
+            send_errors: 0,
+            prev_send_errors: 0,
+        };
+        let template =
+            Template::resolve(Protocol::Netflow9, Profile::Full, CounterWidth::Eight, 256).unwrap();
+        let mut exporter = Exporter::new(
+            Encoder::new(0, template),
+            vec![collector],
+            Duration::from_secs(60),
+            None,
+        );
+        exporter.send_startup_templates();
+        assert_eq!(exporter.collectors[0].send_errors, 1);
+        assert!(exporter.next_deadline() > Instant::now());
+
+        exporter.collectors[0].socket.connect(addr).unwrap();
+        exporter.begin_data();
+        assert!(exporter.encoder.template_included());
+        exporter.flush("retry");
+        exporter.begin_data();
+        assert!(!exporter.encoder.template_included());
     }
 
     /// The point of the whole feature: two collectors, one encode, and the
