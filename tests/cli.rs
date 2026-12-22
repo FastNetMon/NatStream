@@ -183,6 +183,20 @@ fn configuration_is_validated_before_the_system_is_touched() {
     );
 }
 
+/// The parent must report a failed log open to the invoking service manager.
+#[test]
+fn an_unusable_daemon_log_file_fails_the_invocation() {
+    let stderr = expect_refused(&[
+        "-c",
+        "127.0.0.1:4739",
+        "--daemon",
+        "--log-file",
+        "/dev/null/natstream.log",
+    ]);
+    assert!(stderr.contains("/dev/null/natstream.log"), "{stderr}");
+    assert!(!stderr.contains("Daemon started"), "{stderr}");
+}
+
 /// A permanent configuration error must reach the invoking shell. If the
 /// supervisor were started first it would retry the same bad flags forever.
 /// The unusable log path keeps even a regressed binary from leaving a daemon.

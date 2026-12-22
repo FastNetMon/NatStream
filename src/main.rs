@@ -1,10 +1,9 @@
-use std::ffi::CString;
 use std::fs;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::num::NonZeroU32;
 use std::os::fd::AsRawFd;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use std::time::Instant;
@@ -652,25 +651,11 @@ impl Exporter {
 }
 
 fn run_supervisor(args: &Args, template: &Template) -> Result<()> {
-    let pid = unsafe { libc::fork() };
-    if pid < 0 {
-        return Err(anyhow::anyhow!(
-            "fork() failed: {}",
-            io::Error::last_os_error()
-        ));
-    }
+    let pid = fork_supervisor(args.log_file.as_deref())?;
     if pid > 0 {
         info!("Daemon started, supervisor pid={pid}");
         return Ok(());
     }
-
-    if unsafe { libc::setsid() } < 0 {
-        return Err(anyhow::anyhow!(
-            "setsid() failed: {}",
-            io::Error::last_os_error()
-        ));
-    }
-    redirect_stdio(args.log_file.as_deref())?;
 
     // SIGCHLD is included so a worker exit wakes the poll() below, letting the
     // supervisor wait on signals and child status through one descriptor.
@@ -857,41 +842,40 @@ fn should_restart(status: libc::c_int) -> bool {
     }
 }
 
-/// Detach stdio from the terminal. Log output goes to `log_file` when given;
-/// otherwise it is discarded, which leaves the daemon unable to explain itself.
-fn redirect_stdio(log_file: Option<&Path>) -> Result<()> {
-    let devnull = open_fd(Path::new("/dev/null"), libc::O_RDWR, 0)?;
+/// Open both files before forking so the invoking shell sees setup errors.
+/// Only the child redirects its descriptors. The original files close on
+/// return in both processes.
+fn fork_supervisor(log_file: Option<&Path>) -> Result<libc::pid_t> {
+    let devnull = fs::File::options()
+        .read(true)
+        .write(true)
+        .open("/dev/null")
+        .context("failed to open /dev/null")?;
+    let log = log_file
+        .map(|path| {
+            fs::File::options()
+                .append(true)
+                .create(true)
+                .mode(0o640)
+                .open(path)
+                .with_context(|| format!("failed to open {}", path.display()))
+        })
+        .transpose()?;
 
-    let out_fd = match log_file {
-        Some(path) => open_fd(path, libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND, 0o640)?,
-        None => devnull,
-    };
-
-    let result = (|| {
-        dup2_checked(devnull, libc::STDIN_FILENO)?;
-        dup2_checked(out_fd, libc::STDOUT_FILENO)?;
-        dup2_checked(out_fd, libc::STDERR_FILENO)
-    })();
-
-    if out_fd != devnull && out_fd > libc::STDERR_FILENO {
-        unsafe { libc::close(out_fd) };
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(io::Error::last_os_error()).context("fork() failed");
     }
-    if devnull > libc::STDERR_FILENO {
-        unsafe { libc::close(devnull) };
+    if pid == 0 {
+        if unsafe { libc::setsid() } < 0 {
+            return Err(io::Error::last_os_error()).context("setsid() failed");
+        }
+        let output = log.as_ref().unwrap_or(&devnull).as_raw_fd();
+        dup2_checked(devnull.as_raw_fd(), libc::STDIN_FILENO)?;
+        dup2_checked(output, libc::STDOUT_FILENO)?;
+        dup2_checked(output, libc::STDERR_FILENO)?;
     }
-
-    result
-}
-
-fn open_fd(path: &Path, flags: libc::c_int, mode: libc::c_uint) -> Result<libc::c_int> {
-    let c_path = CString::new(path.as_os_str().as_bytes())
-        .with_context(|| format!("path {} contains a NUL byte", path.display()))?;
-    let fd = unsafe { libc::open(c_path.as_ptr(), flags, mode) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error())
-            .with_context(|| format!("failed to open {}", path.display()));
-    }
-    Ok(fd)
+    Ok(pid)
 }
 
 fn dup2_checked(fd: libc::c_int, target_fd: libc::c_int) -> Result<()> {
