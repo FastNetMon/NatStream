@@ -126,9 +126,7 @@ fn plain_event(index: u32) -> Vec<u8> {
 fn datagram(events: usize, nat_in: Option<u32>) -> Vec<u8> {
     let mut buf = Vec::new();
     for index in 0..u32::try_from(events).expect("event count fits in u32") {
-        if let Some(nat_in) = nat_in
-            && index % nat_in == 0
-        {
+        if let Some(nat_in) = nat_in.filter(|n| index % n == 0) {
             let msg_type = if (index / nat_in) % 2 == 0 {
                 IPCTNL_MSG_CT_NEW
             } else {

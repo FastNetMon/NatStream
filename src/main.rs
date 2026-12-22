@@ -676,12 +676,14 @@ fn wait_before_restart(signals: &SignalFd, delay: Duration) -> Result<bool> {
             Err(e) => return Err(e).context("poll() on signalfd failed"),
         };
 
-        if ready
-            && let Some(sig) = signals
-                .read_pending()
-                .context("failed to read signalfd")?
-                .into_iter()
-                .find(|&sig| sig != libc::SIGCHLD)
+        if !ready {
+            continue;
+        }
+        if let Some(sig) = signals
+            .read_pending()
+            .context("failed to read signalfd")?
+            .into_iter()
+            .find(|&sig| sig != libc::SIGCHLD)
         {
             info!("Received signal {sig} while waiting to restart");
             return Ok(true);

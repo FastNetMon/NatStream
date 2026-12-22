@@ -10,6 +10,16 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  msrv:
+    name: minimum supported Rust
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check every target with Rust 1.85
+        run: |
+          rustup toolchain install 1.85.0 --profile minimal --no-self-update
+          cargo +1.85.0 check --locked --all-targets
+
   # Everything that needs nothing from the kernel: the unit tests, and the
   # integration tests that drive the real binary's configuration handling.
   # Formatting and lints have workflows of their own.
