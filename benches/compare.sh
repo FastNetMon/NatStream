@@ -150,13 +150,15 @@ main() {
 
     case "$MODE" in
         list)
-            local baselines
+            local baselines baseline
             baselines="$(list_baselines)"
             if [[ -z "$baselines" ]]; then
                 echo "no saved baselines"
             else
                 echo "saved baselines:"
-                sed 's/^/  /' <<<"$baselines"
+                while IFS= read -r baseline; do
+                    printf '  %s\n' "$baseline"
+                done <<<"$baselines"
             fi
             ;;
         save)
@@ -167,7 +169,7 @@ main() {
             echo "      $0 --against $NAME" >&2
             ;;
         against)
-            if ! list_baselines | grep -qx "$NAME"; then
+            if ! list_baselines | grep -Fx -- "$NAME" >/dev/null; then
                 die "no baseline called '$NAME' (see --list, or create one with --save $NAME)"
             fi
             echo "==> benchmarking against '$NAME'" >&2
