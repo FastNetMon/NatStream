@@ -198,7 +198,7 @@ mod tests {
         assert_eq!(pending, expected);
 
         // Draining leaves the descriptor idle rather than blocking on it.
-        assert!(signals.read_pending().unwrap().is_empty());
+        assert_eq!(signals.read_pending().unwrap(), []);
         assert!(!poll_readable(signals.as_raw_fd(), 0).unwrap());
     }
 
@@ -209,7 +209,7 @@ mod tests {
         let signals = SignalFd::new(&[libc::SIGUSR1]).unwrap();
 
         let started = Instant::now();
-        assert!(signals.read_pending().unwrap().is_empty());
+        assert_eq!(signals.read_pending().unwrap(), []);
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "read_pending must not block"
