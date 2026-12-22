@@ -7,8 +7,8 @@ if [ "$1" = "configure" ]; then
     if [ -d /run/systemd/system ]; then
         systemctl daemon-reload >/dev/null 2>&1 || true
         # Restart on upgrade, but only if the admin had it running.
-        if systemctl is-active --quiet "${PKG}.service" 2>/dev/null; then
-            systemctl restart "${PKG}.service" >/dev/null 2>&1 || true
+        if [ -n "$2" ] && systemctl is-active --quiet "${PKG}.service" 2>/dev/null; then
+            deb-systemd-invoke restart "${PKG}.service" >/dev/null || true
         fi
     fi
 
