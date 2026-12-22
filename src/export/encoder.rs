@@ -53,11 +53,6 @@ pub struct Encoder {
     /// the wall clock therefore skews v9 flow times against a sysUpTime taken
     /// from the monotonic one; IPFIX, being absolute, is unaffected.
     uptime_zero_ms: u64,
-    /// Wall clock when the current message was begun, in epoch nanoseconds.
-    /// Read once per message rather than once per record: it is only ever a
-    /// stand-in for a timestamp the kernel did not report, and a message is
-    /// filled and flushed well inside the millisecond the field carries.
-    observed_ns: u64,
 }
 
 /// Time since the Unix epoch, or zero if the clock is set before it.
@@ -93,13 +88,13 @@ impl Encoder {
             saturated_counters: 0,
             started,
             uptime_zero_ms: u64::try_from(now.as_millis()).unwrap_or(u64::MAX),
-            observed_ns: u64::try_from(now.as_nanos()).unwrap_or(u64::MAX),
         }
     }
 
-    /// What flow timestamps in this message are measured against.
+    /// A message can collect events across many receives. A missing timestamp
+    /// must reflect when this event was observed, even in a partly full message.
     fn time_base(&self) -> TimeBase {
-        TimeBase::new(self.protocol(), self.observed_ns, self.uptime_zero_ms)
+        TimeBase::new(self.protocol(), epoch_now_ns(), self.uptime_zero_ms)
     }
 
     fn protocol(&self) -> Protocol {
@@ -122,7 +117,6 @@ impl Encoder {
         self.record_count = 0;
         self.data_set_open = false;
         self.template_included = include_template;
-        self.observed_ns = epoch_now_ns();
 
         // Reserve space for the message header (filled in finalize)
         self.offset = self.protocol().header_len();
@@ -752,10 +746,31 @@ mod tests {
             "a flow cannot be switched after the packet reporting it was built: \
              {first_switched} > {sys_up_time}"
         );
-        // Both were taken at begin_message, a message's worth of work before
-        // the sysUpTime in the header.
+        // The record was observed just before the header was written.
         assert!(sys_up_time - first_switched < 1_000);
         assert_eq!(first_switched, last_switched);
+    }
+
+    #[test]
+    fn missing_timestamps_follow_each_event_in_a_batch() {
+        let mut enc = encoder();
+        let mut ev = event();
+        ev.flow_start_ns = None;
+        ev.flow_end_ns = None;
+
+        let record_size = enc.template.record_size;
+        enc.begin_message(false);
+        assert!(enc.add_record(&ev));
+        std::thread::sleep(Duration::from_millis(5));
+        let earliest = epoch_now_ns() / 1_000_000;
+        assert!(enc.add_record(&ev));
+        let (msg, _) = enc.finalize();
+
+        let first = IPFIX_HEADER_LEN + SET_HEADER_LEN + 58;
+        let second = first + record_size;
+        assert!(be64(&msg[first..]) < earliest);
+        assert!(be64(&msg[second..]) >= earliest);
+        assert_eq!(be64(&msg[second..]), be64(&msg[second + 8..]));
     }
 
     /// IPFIX carries the same instant as absolute epoch milliseconds, which is
