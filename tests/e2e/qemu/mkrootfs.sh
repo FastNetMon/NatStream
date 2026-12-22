@@ -30,8 +30,12 @@ apt-get install -y --no-install-recommends \
 echo "==> installing the package under test"
 # Installed here rather than in the VM so a broken dependency fails the build
 # loudly, instead of leaving a VM that boots but has no exporter on it.
-deb=$(ls "${INPUT}"/*.deb | head -1)
-[ -n "${deb}" ] || { echo "no .deb in ${INPUT}" >&2; exit 1; }
+packages=("${INPUT}"/*.deb)
+if (( ${#packages[@]} != 1 )) || [[ ! -f "${packages[0]}" ]]; then
+    echo "expected exactly one .deb in ${INPUT}" >&2
+    exit 1
+fi
+deb=${packages[0]}
 echo "    ${deb##*/}"
 dpkg -i "${deb}"
 

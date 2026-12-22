@@ -55,6 +55,17 @@ check_prerequisites() {
 
 # ---- The package under test ----
 
+newest_deb() {
+    local package newest=""
+    for package in "$ROOT"/dist/natstream_*deb13*.deb; do
+        [[ -f "$package" ]] || continue
+        if [[ -z "$newest" || "$package" -nt "$newest" ]]; then
+            newest=$package
+        fi
+    done
+    printf '%s\n' "$newest"
+}
+
 find_deb() {
     if [[ -n "${DEB:-}" ]]; then
         [[ -f "$DEB" ]] || die "DEB=$DEB does not exist"
@@ -65,11 +76,11 @@ find_deb() {
     # The guest is Debian trixie, so it needs the package built for trixie:
     # the whole point of the per-distro build is that the libc differs.
     local candidate
-    candidate=$(ls -t "$ROOT"/dist/natstream_*deb13*.deb 2>/dev/null | head -1)
+    candidate=$(newest_deb)
     if [[ -z "$candidate" ]]; then
         log "no trixie package in dist/, building one"
-        "$ROOT/build.sh" trixie >&2
-        candidate=$(ls -t "$ROOT"/dist/natstream_*deb13*.deb 2>/dev/null | head -1)
+        "$ROOT/build.sh" trixie >&2 || die "trixie package build failed"
+        candidate=$(newest_deb)
     fi
     [[ -n "$candidate" ]] || die "no package to test; run ./build.sh trixie"
     echo "$candidate"
