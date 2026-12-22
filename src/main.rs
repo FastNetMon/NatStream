@@ -121,31 +121,32 @@ fn main() -> Result<()> {
         .format_timestamp_millis()
         .init();
 
+    let template = validate_config(&args)?;
     if args.daemon {
-        return run_supervisor(&args);
+        return run_supervisor(&args, &template);
     }
 
-    run_worker(&args)
+    run_worker(&args, template)
 }
 
-// The event loop is a single sequence of steps over state that every one of
-// them touches; splitting it would scatter that state across signatures without
-// making any part easier to follow.
-#[allow(clippy::too_many_lines)]
-fn run_worker(args: &Args) -> Result<()> {
+fn validate_config(args: &Args) -> Result<Template> {
     // Validate the configuration before touching anything on the system, so a
     // bad flag is reported as a bad flag rather than as whatever fails next.
     if args.template_interval == 0 {
         anyhow::bail!("--template-interval must be at least 1 second");
     }
-    let template = Template::resolve(
+    Template::resolve(
         args.protocol,
         args.profile,
         CounterWidth::from_bytes(args.counter_width)?,
         args.template_id,
     )
-    .context("Invalid export configuration")?;
+    .context("Invalid export configuration")
+}
 
+// Keep the event loop and the state it updates together.
+#[allow(clippy::too_many_lines)]
+fn run_worker(args: &Args, template: Template) -> Result<()> {
     info!(
         "Starting natstream worker, collectors={}",
         join_addresses(&args.collector)
@@ -520,7 +521,7 @@ fn flush_message(
     }
 }
 
-fn run_supervisor(args: &Args) -> Result<()> {
+fn run_supervisor(args: &Args, template: &Template) -> Result<()> {
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         return Err(anyhow::anyhow!(
@@ -567,7 +568,7 @@ fn run_supervisor(args: &Args) -> Result<()> {
                     error!("{e:#}");
                     1
                 }
-                Ok(()) => match run_worker(args) {
+                Ok(()) => match run_worker(args, template.clone()) {
                     Ok(()) => 0,
                     Err(e) => {
                         error!("Worker exited with error: {e:#}");

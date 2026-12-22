@@ -155,6 +155,34 @@ fn configuration_is_validated_before_the_system_is_touched() {
     );
 }
 
+/// A permanent configuration error must reach the invoking shell. If the
+/// supervisor were started first it would retry the same bad flags forever.
+/// The unusable log path keeps even a regressed binary from leaving a daemon.
+#[test]
+fn daemon_mode_validates_before_forking() {
+    for (flag, value, message) in [
+        ("--template-id", "255", "template ID must be at least"),
+        (
+            "--template-interval",
+            "0",
+            "--template-interval must be at least",
+        ),
+        ("--counter-width", "5", "counter width must be 4 or 8"),
+    ] {
+        let stderr = expect_refused(&[
+            "-c",
+            "127.0.0.1:4739",
+            "--daemon",
+            "--log-file",
+            "/dev/null/log",
+            flag,
+            value,
+        ]);
+        assert!(stderr.contains(message), "{stderr}");
+        assert!(!stderr.contains("Daemon started"), "{stderr}");
+    }
+}
+
 // ---- Usage output ----
 
 #[test]
