@@ -1,0 +1,112 @@
+.TH NATSTREAM 8 "2026-12-22" "NatStream" "System Administration"
+.SH NAME
+natstream \- export Linux IPv4 conntrack NAT events over UDP
+.SH SYNOPSIS
+.B natstream
+.BI \-\-collector " address:port"
+.RI [ options ]
+.SH DESCRIPTION
+.B natstream
+listens for NAT session creation and deletion in the current network
+namespace and sends IPFIX or NetFlow v9 messages to each collector.
+It requires
+.B CAP_NET_ADMIN
+and the Linux conntrack netlink interface.
+.PP
+UDP delivery can lose records.
+Use a protected network because the messages contain cleartext addresses
+and ports, including destinations.
+The exporter runs in the foreground by default and logs to standard error.
+.SH OPTIONS
+.TP
+.BI "\-c, \-\-collector " address:port
+Specify a numeric IPv4 address or a bracketed IPv6 address and a nonzero
+UDP port.
+Repeat the option or separate endpoints with commas.
+At least one endpoint is required.
+.TP
+.BI "\-\-protocol " protocol
+Select
+.B ipfix
+(the default) or
+.BR netflow9 .
+.TP
+.BI "\-\-profile " profile
+Select
+.B full
+(both translations, the default),
+.B nat\-source
+(omit the translated destination), or
+.B flow\-only
+(omit all NAT fields, including the event type).
+.TP
+.BI "\-\-counter\-width " bytes
+Use 8 bytes per counter by default.
+Use 4 for collectors that require narrower fields.
+Values above 4294967295 are clamped in that mode.
+.TP
+.BI "\-\-domain\-id " number
+Set the IPFIX observation domain ID or NetFlow v9 source ID.
+The default is 0.
+.TP
+.BI "\-\-template\-id " number
+Set the template ID from 256 through 65535.
+The default is 256.
+.TP
+.BI "\-\-template\-interval " seconds
+Refresh the template at this positive interval, even while idle.
+The default is 5 seconds.
+.TP
+.BI "\-\-template\-packets " number
+Also refresh the template every specified number of export packets.
+The first threshold reached resets both counters.
+Use 1 to include a template with every data message.
+By default only the time interval applies.
+.TP
+.BI "\-\-recv\-buf " bytes
+Request this netlink receive buffer size.
+The default is 4194304 bytes.
+.TP
+.BI "\-\-send\-buf " bytes
+Request this UDP send buffer size per collector.
+The default is 4194304 bytes.
+.TP
+.B \-\-no\-sysctl
+Leave conntrack settings unchanged.
+By default the exporter tries to enable events, accounting and timestamps
+in the current network namespace.
+These settings persist after exit.
+.TP
+.B \-v, \-\-verbose
+Enable debug logging, including individual session details.
+.TP
+.B \-\-daemon
+Run in the background with a supervisor that restarts a failed worker.
+The packaged systemd service provides its own supervision.
+.TP
+.BI "\-\-log\-file " path
+In daemon mode, append output to this file.
+Daemon output is otherwise discarded.
+.TP
+.B \-h, \-\-help
+Print help and exit.
+.TP
+.B \-V, \-\-version
+Print the version and exit.
+.SH FILES
+.TP
+.I /etc/default/natstream
+Set
+.B COLLECTOR
+and optional
+.B EXPORTER_OPTS
+before enabling the packaged service.
+.SH EXAMPLES
+.EX
+natstream \-\-collector 192.0.2.1:4739
+natstream \-c '[2001:db8::1]:2055' \-\-protocol netflow9
+.EE
+.SH SEE ALSO
+.BR systemctl (1),
+.BR netlink (7),
+.BR udp (7)

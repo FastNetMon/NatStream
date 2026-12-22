@@ -63,6 +63,7 @@ def verify_package():
         "/usr/sbin/natstream",
         "/usr/lib/systemd/system/natstream.service",
         "/usr/share/doc/natstream/changelog.Debian.gz",
+        "/usr/share/man/man8/natstream.8.gz",
         DEFAULTS,
     ):
         check(os.path.exists(path), f"the package did not install {path}")

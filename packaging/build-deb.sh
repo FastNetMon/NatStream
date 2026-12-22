@@ -47,6 +47,9 @@ strip --strip-unneeded "${stage}/usr/sbin/${BIN}"
 install -D -m 0644 "packaging/systemd/${PKG}.service"       "${stage}/usr/lib/systemd/system/${PKG}.service"
 install -D -m 0644 "packaging/default/${PKG}"               "${stage}/etc/default/${PKG}"
 install -D -m 0644 README.md                                "${stage}/usr/share/doc/${PKG}/README.md"
+install -d -m 0755 "${stage}/usr/share/man" "${stage}/usr/share/man/man8"
+gzip -9n < "packaging/${PKG}.8" > "${stage}/usr/share/man/man8/${PKG}.8.gz"
+chmod 0644 "${stage}/usr/share/man/man8/${PKG}.8.gz"
 
 # The package version varies by distribution and Debian revision. Generate
 # the corresponding entry from the same metadata as the control file.
