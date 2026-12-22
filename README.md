@@ -361,8 +361,9 @@ delivers a separate copy of each conntrack event to each instance.
   others.
 - Every 10 seconds, any netlink drops, UDP send failures, truncated datagrams and
   messages from a non-kernel sender are logged.
-- The daemon runs as root throughout; it does not yet drop privileges after
-  opening its sockets.
+- The packaged systemd service runs as a dynamic unprivileged user with
+  `CAP_NET_ADMIN`. When launched directly, including with `--daemon`,
+  NatStream keeps the identity and privileges of the invoking process.
 
 ## Development
 
