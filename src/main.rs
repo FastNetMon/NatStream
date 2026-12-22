@@ -91,9 +91,9 @@ struct Args {
     #[arg(long, default_value_t = export::elements::DEFAULT_TEMPLATE_ID)]
     template_id: u16,
 
-    /// Seconds between template retransmissions
+    /// Seconds between template retransmissions (1 to 4294967295)
     #[arg(long, default_value_t = export::elements::DEFAULT_TEMPLATE_INTERVAL_SECS)]
-    template_interval: u64,
+    template_interval: u32,
 
     /// Enable verbose (debug) logging
     #[arg(short, long)]
@@ -196,7 +196,8 @@ fn run_worker(args: &Args, template: Template) -> Result<()> {
 
     info!("Listening for conntrack NAT events...");
 
-    let template_interval = Duration::from_secs(args.template_interval);
+    // Even the maximum u32 interval fits in a Linux monotonic deadline.
+    let template_interval = Duration::from_secs(u64::from(args.template_interval));
     let stats_interval = Duration::from_secs(STATS_INTERVAL_SECS);
 
     let mut running = true;

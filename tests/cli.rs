@@ -101,6 +101,19 @@ fn a_zero_template_interval_is_refused() {
 }
 
 #[test]
+fn an_interval_that_would_overflow_the_poll_deadline_is_refused() {
+    let stderr = expect_refused(&[
+        "-c",
+        "127.0.0.1:4739",
+        "--template-interval",
+        "18446744073709551615",
+    ]);
+    assert!(stderr.contains("--template-interval"), "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert!(!stderr.contains("Starting natstream"), "{stderr}");
+}
+
+#[test]
 fn the_collector_is_required() {
     let stderr = expect_refused(&[]);
     assert!(
