@@ -11,6 +11,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use log::{debug, error, info, warn};
 
+use natstream::event::ConntrackEvent;
 use natstream::export::{self, CounterWidth, Encoder, Profile, Protocol, Template};
 use natstream::netlink::constants::{
     DEFAULT_RECV_BUF_SIZE, DEFAULT_SEND_BUF_SIZE, RECV_BATCH_SIZE, RECV_SLOT_SIZE, buffer_size,
@@ -34,9 +35,8 @@ const RESTART_BACKOFF_MAX: Duration = Duration::from_secs(60);
 /// rather than part of a crash loop, and resets the backoff.
 const HEALTHY_RUNTIME: Duration = Duration::from_secs(60);
 
-/// Flush timeout: if records are buffered and no new data arrives within this
-/// period, send what we have.
-const FLUSH_TIMEOUT_MS: i32 = 100;
+/// Maximum time to keep the first record of a partial message buffered.
+const FLUSH_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// How often the drop and error counters are reported.
 const STATS_INTERVAL_SECS: u64 = 10;
@@ -173,18 +173,16 @@ fn run_worker(args: &Args, template: Template) -> Result<()> {
         .context("Failed to set up signal handling")?;
 
     // One socket per collector; every message goes to all of them.
-    let mut collectors = open_collectors(&args.collector, args.send_buf)?;
+    let collectors = open_collectors(&args.collector, args.send_buf)?;
 
     // Create netlink socket
     let nl_socket = NetlinkSocket::open(args.recv_buf).context("Failed to open netlink socket")?;
 
-    // Create the encoder from the template resolved above
-    let mut encoder = Encoder::new(args.domain_id, template);
-
-    // Send initial template
-    let mut include_template = true;
-    let mut last_template_time = Instant::now();
-    let mut message_active = false;
+    let mut exporter = Exporter::new(
+        Encoder::new(args.domain_id, template),
+        collectors,
+        Duration::from_secs(u64::from(args.template_interval)),
+    );
 
     let mut last_stats_time = Instant::now();
     let mut prev_nl_drops: u64 = nl_socket.get_drops();
@@ -199,20 +197,16 @@ fn run_worker(args: &Args, template: Template) -> Result<()> {
 
     info!("Listening for conntrack NAT events...");
 
-    // Even the maximum u32 interval fits in a Linux monotonic deadline.
-    let template_interval = Duration::from_secs(u64::from(args.template_interval));
     let stats_interval = Duration::from_secs(STATS_INTERVAL_SECS);
 
     let mut running = true;
     while running {
-        // Check if template retransmit is due
+        // Check deadlines even when every poll returns immediately with data.
         let now = Instant::now();
-        if now.duration_since(last_template_time) >= template_interval {
-            include_template = true;
-        }
+        exporter.send_due(now);
 
-        // Report drop stats every 10 seconds
         if now.duration_since(last_stats_time) >= stats_interval {
+            let collectors = &mut exporter.collectors;
             // The kernel drop counter is a u32 that wraps, and reads as 0 if
             // SO_MEMINFO is unavailable, so it is not monotonic in practice.
             let nl_drops = nl_socket.get_drops();
@@ -224,7 +218,7 @@ fn run_worker(args: &Args, template: Template) -> Result<()> {
                 .sum();
             let new_truncated = truncated_msgs.saturating_sub(prev_truncated_msgs);
             let new_foreign = foreign_msgs.saturating_sub(prev_foreign_msgs);
-            let saturated = encoder.saturated_counters();
+            let saturated = exporter.encoder.saturated_counters();
             let new_saturated = saturated.saturating_sub(prev_saturated);
             if new_nl_drops > 0
                 || new_send_errors > 0
@@ -242,11 +236,11 @@ fn run_worker(args: &Args, template: Template) -> Result<()> {
             if new_send_errors > 0 && collectors.len() > 1 {
                 warn!(
                     "udp_send failures by collector: {}",
-                    failure_breakdown(&collectors)
+                    failure_breakdown(collectors)
                 );
             }
             prev_nl_drops = nl_drops;
-            for collector in &mut collectors {
+            for collector in collectors {
                 collector.prev_send_errors = collector.send_errors;
             }
             prev_truncated_msgs = truncated_msgs;
@@ -255,30 +249,10 @@ fn run_worker(args: &Args, template: Template) -> Result<()> {
             last_stats_time = now;
         }
 
-        // A retransmit falling due with nothing buffered goes out on its own,
-        // so a collector that ages templates out is refreshed even when the
-        // link is idle.
-        if include_template && !message_active {
-            encoder.begin_message(true);
-            flush_message(
-                &mut encoder,
-                &mut collectors,
-                &mut include_template,
-                &mut last_template_time,
-                "template",
-            );
-        }
-
-        // Poll: use the flush timeout if a message is buffered, otherwise sleep
-        // until the next timer is due. Signals arrive on the signalfd, so there
-        // is no reason to wake up otherwise.
-        let timeout = if message_active {
-            FLUSH_TIMEOUT_MS
-        } else {
-            let next_deadline =
-                (last_template_time + template_interval).min(last_stats_time + stats_interval);
-            ms_until(next_deadline, Instant::now())
-        };
+        let deadline = exporter
+            .next_deadline()
+            .min(last_stats_time + stats_interval);
+        let timeout = ms_until(deadline, Instant::now());
         let (ready, signalled) = match nl_socket.poll_with(signals.as_raw_fd(), timeout) {
             Ok(state) => state,
             Err(e) => {
@@ -300,20 +274,6 @@ fn run_worker(args: &Args, template: Template) -> Result<()> {
         }
 
         if !ready {
-            // Timeout — flush whatever is buffered. Clear the active flag even
-            // when there was nothing to send, so a message begun for a batch
-            // that turned out to hold no NAT events does not keep the loop on
-            // the short flush timeout indefinitely.
-            if message_active {
-                flush_message(
-                    &mut encoder,
-                    &mut collectors,
-                    &mut include_template,
-                    &mut last_template_time,
-                    "flush",
-                );
-                message_active = false;
-            }
             continue;
         }
 
@@ -357,31 +317,9 @@ fn run_worker(args: &Args, template: Template) -> Result<()> {
                     continue;
                 }
 
-                // Ensure we have an active message
-                if !message_active {
-                    encoder.begin_message(include_template);
-                    message_active = true;
-                }
-
-                // Parse all conntrack messages and encode them
                 parse_conntrack_messages(bytes, |event| {
                     debug!("{event}");
-
-                    if !encoder.add_record(&event) {
-                        // Message full — finalize and send, then start a new one
-                        flush_message(
-                            &mut encoder,
-                            &mut collectors,
-                            &mut include_template,
-                            &mut last_template_time,
-                            "full",
-                        );
-
-                        encoder.begin_message(include_template);
-                        if !encoder.add_record(&event) {
-                            error!("BUG: failed to add record to fresh message");
-                        }
-                    }
+                    exporter.add_record(&event);
                 });
             }
 
@@ -392,16 +330,7 @@ fn run_worker(args: &Args, template: Template) -> Result<()> {
         }
     }
 
-    // Flush remaining records on shutdown
-    if message_active {
-        flush_message(
-            &mut encoder,
-            &mut collectors,
-            &mut include_template,
-            &mut last_template_time,
-            "shutdown",
-        );
-    }
+    exporter.flush("shutdown");
 
     info!("Worker shutting down.");
     Ok(())
@@ -500,40 +429,81 @@ fn failure_breakdown(collectors: &[Collector]) -> String {
         .join(" ")
 }
 
-/// Send the buffered message, if it holds anything worth sending.
-///
-/// A message carrying the template settles the retransmit schedule whether or
-/// not the send succeeds: retrying immediately would spin, and the next
-/// interval will carry the template again anyway.
-fn flush_message(
-    encoder: &mut Encoder,
-    collectors: &mut [Collector],
-    include_template: &mut bool,
-    last_template_time: &mut Instant,
-    reason: &str,
-) {
-    if !encoder.has_pending_output() {
-        return;
+/// One encoder feeds all collectors. Only accepted records arm the flush
+/// deadline, and unrelated netlink traffic never moves it.
+struct Exporter {
+    encoder: Encoder,
+    collectors: Vec<Collector>,
+    flush_deadline: Option<Instant>,
+    next_template: Instant,
+    template_interval: Duration,
+}
+
+impl Exporter {
+    fn new(mut encoder: Encoder, collectors: Vec<Collector>, template_interval: Duration) -> Self {
+        encoder.begin_message(false);
+        Self {
+            encoder,
+            collectors,
+            flush_deadline: None,
+            next_template: Instant::now(),
+            template_interval,
+        }
     }
 
-    if encoder.template_included() {
-        *include_template = false;
-        *last_template_time = Instant::now();
+    fn next_deadline(&self) -> Instant {
+        self.flush_deadline
+            .map_or(self.next_template, |flush| flush.min(self.next_template))
     }
 
-    // The message is encoded once; only the send() repeats per collector.
-    let (data, count) = encoder.finalize();
-    for collector in collectors {
-        match collector.socket.send(data) {
-            Ok(_) => debug!(
-                "Sent message with {count} records to {} ({reason})",
-                collector.addr
-            ),
-            Err(e) => {
-                collector.send_errors += 1;
-                warn!("sendto() to {} failed: {e}", collector.addr);
+    fn add_record(&mut self, event: &ConntrackEvent) {
+        if !self.encoder.add_record(event) {
+            self.flush("full");
+            if !self.encoder.add_record(event) {
+                error!("BUG: failed to add record to fresh message");
+                return;
             }
         }
+        self.flush_deadline
+            .get_or_insert_with(|| Instant::now() + FLUSH_TIMEOUT);
+    }
+
+    fn send_due(&mut self, now: Instant) {
+        let refresh = now >= self.next_template;
+        if self
+            .flush_deadline
+            .is_some_and(|deadline| now >= deadline || refresh)
+        {
+            self.flush("flush");
+        }
+        if refresh {
+            self.encoder.begin_message(true);
+            self.flush("template");
+            // Keep the timer advancing even if a destination failed.
+            self.next_template = now + self.template_interval;
+        }
+    }
+
+    fn flush(&mut self, reason: &str) {
+        if !self.encoder.has_pending_output() {
+            return;
+        }
+        // The message is encoded once; only the send() repeats per collector.
+        let (data, count) = self.encoder.finalize();
+        for collector in &mut self.collectors {
+            match collector.socket.send(data) {
+                Ok(_) => debug!(
+                    "Sent message with {count} records to {} ({reason})",
+                    collector.addr
+                ),
+                Err(e) => {
+                    collector.send_errors += 1;
+                    warn!("sendto() to {} failed: {e}", collector.addr);
+                }
+            }
+        }
+        self.encoder.begin_message(false);
+        self.flush_deadline = None;
     }
 }
 
@@ -1178,7 +1148,7 @@ mod tests {
         }
         let addrs = vec![first.local_addr().unwrap(), second.local_addr().unwrap()];
 
-        let mut collectors = open_collectors(&addrs, DEFAULT_SEND_BUF_SIZE).expect("loopback");
+        let collectors = open_collectors(&addrs, DEFAULT_SEND_BUF_SIZE).expect("loopback");
         let template = Template::resolve(
             Protocol::Ipfix,
             Profile::Full,
@@ -1186,18 +1156,12 @@ mod tests {
             export::elements::DEFAULT_TEMPLATE_ID,
         )
         .unwrap();
-        let mut encoder = Encoder::new(0, template);
-        encoder.begin_message(true);
-
-        let mut include_template = true;
-        let mut last_template_time = Instant::now();
-        flush_message(
-            &mut encoder,
-            &mut collectors,
-            &mut include_template,
-            &mut last_template_time,
-            "test",
+        let mut exporter = Exporter::new(
+            Encoder::new(0, template),
+            collectors,
+            Duration::from_secs(5),
         );
+        exporter.send_due(Instant::now());
 
         let mut at_first = [0u8; 2048];
         let mut at_second = [0u8; 2048];
@@ -1210,7 +1174,7 @@ mod tests {
 
         assert_eq!(at_first[..first_len], at_second[..second_len]);
         assert!(first_len > 0);
-        assert!(collectors.iter().all(|c| c.send_errors == 0));
+        assert!(exporter.collectors.iter().all(|c| c.send_errors == 0));
     }
 
     /// The per-collector counters exist so the stats line can say which

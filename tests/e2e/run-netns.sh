@@ -128,6 +128,7 @@ main() {
             "--protocol netflow9 --profile full       --counter-width 4"
             "--protocol netflow9 --profile flow-only  --counter-width 4"
             "--protocol ipfix    --profile full       --counter-width 8 --fanout"
+            "--protocol ipfix    --profile full       --counter-width 8 --busy"
         )
     else
         cases=("$*")

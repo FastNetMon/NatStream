@@ -13,6 +13,7 @@ The flow it builds, and everything it asserts about the export, live in
 import argparse
 import contextlib
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -28,6 +29,7 @@ from natflow import (  # noqa: E402
     Failure,
     check,
     collect_the_session,
+    exchange_packets,
     setup_nat,
     verify_export,
 )
@@ -110,6 +112,34 @@ class Exporter:
             self._reader.join(timeout=2)
 
 
+def verify_busy_timers(collector):
+    """Keep netlink readable without filling the partial NAT message."""
+    check(collector.collect_until(lambda c: bool(c.templates), 5),
+          "the startup template never arrived")
+    started = time.monotonic()
+    port = exchange_packets()
+    first_seen = None
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sink:
+        sink.bind((COLLECTOR_HOST, 0))
+        while time.monotonic() - started < 2 * TEMPLATE_INTERVAL:
+            # A fresh source port creates a new, untranslated conntrack.
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+                sender.sendto(b".", sink.getsockname())
+            collector.collect_until(lambda _: False, 0.015)
+            if collector.records and first_seen is None:
+                first_seen = time.monotonic() - started
+            if sum(bool(m.templates) for m in collector.messages) >= 2:
+                break
+    check(first_seen is not None and first_seen < TEMPLATE_INTERVAL / 2,
+          f"unrelated traffic delayed the partial message ({first_seen}s)")
+    check([r["sourceTransportPort"] for r in collector.records] == [port],
+          "the one NAT record was lost or duplicated")
+    check(sum(bool(m.templates) for m in collector.messages) >= 2,
+          "continuous unrelated traffic prevented template refresh")
+    print(f"ok: partial message after {first_seen:.3f}s and template refreshed "
+          "during continuous non-NAT traffic", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exporter", required=True, help="path to the binary")
@@ -119,6 +149,8 @@ def main():
     parser.add_argument("--counter-width", default="8", choices=["4", "8"])
     parser.add_argument("--timeout", type=float, default=30,
                         help="seconds to wait for the expected records")
+    parser.add_argument("--busy", action="store_true",
+                        help="exercise export timers under non-NAT traffic")
     parser.add_argument("--fanout", action="store_true",
                         help="export to a second collector as well, and check "
                              "both received the same records")
@@ -151,6 +183,10 @@ def main():
         # The startup line the README promises, reporting the resolved shape.
         check(any("Exporting" in line and "record=" in line for line in exporter.log),
               "the effective configuration was not logged:\n" + exporter.log_text)
+
+        if args.busy:
+            verify_busy_timers(collector)
+            return 0
 
         client_port, arrived = collect_the_session(
             collector, args.timeout, args.profile)

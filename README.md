@@ -327,6 +327,8 @@ the kernel copies every conntrack event once per instance.
 
 ## Notes
 
+- Partial data messages have a 100 ms flush deadline from their first record.
+  Unrelated conntrack traffic cannot extend it or defer template refresh.
 - Uses only a small set of dependencies and manual encoding/parsing for hot-path efficiency.
 - Messages are capped to an MTU-safe size of 1472 bytes. NetFlow v9 FlowSets are
   padded to a 4-byte boundary as RFC 3954 asks.
