@@ -135,6 +135,7 @@ boot_vm() {
         -kernel "$KERNEL" \
         -drive "file=$IMAGE,format=raw,if=virtio" \
         -snapshot \
+        -nic none \
         -append "root=/dev/vda rw console=ttyS0 panic=10 systemd.show_status=false init=/lib/systemd/systemd" \
         -display none \
         -serial "file:$CONSOLE" \
