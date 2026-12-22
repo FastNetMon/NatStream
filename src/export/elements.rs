@@ -23,8 +23,8 @@ pub const NETFLOW9_ALIGNMENT: usize = 4;
 
 /// The field types where `NetFlow` v9 diverges from the IPFIX registry.
 ///
-/// v9 has no enterprise mechanism, so RFC 5103 reverse elements cannot be
-/// expressed; it has dedicated types for a flow's reverse direction instead.
+/// The exporter uses the v9 OUT fields for reply counts by convention.
+/// RFC 3954 section 8 does not define a biflow direction for these types.
 pub const V9_OUT_BYTES: u16 = 23;
 pub const V9_OUT_PKTS: u16 = 24;
 

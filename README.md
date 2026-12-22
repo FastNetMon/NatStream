@@ -228,12 +228,16 @@ Fields 7–10 come from the conntrack reply tuple, so SNAT, DNAT and combined
 translations all report the address and port they actually rewrote; a direction
 that was not translated simply repeats the original value.
 
-Fields 13 and 14 report the flow's reply direction. Under IPFIX that is an RFC
-5103 reverse Information Element, so the collector must handle enterprise-specific
-field specifiers. NetFlow v9 has no enterprise mechanism, so it uses the dedicated
-`OUT_BYTES`/`OUT_PKTS` types instead. Note these are *not* interchangeable: IEs
-23/24 under IPFIX mean `postOctetDeltaCount`/`postPacketDeltaCount`, the forward
-direction as modified by a middlebox, which is a different quantity.
+Fields 13 and 14 contain the reply-direction counts. IPFIX uses
+[RFC 5103](https://www.rfc-editor.org/rfc/rfc5103.html) reverse Information
+Elements with PEN 29305. NetFlow v9 uses types 23 and 24 as a collector
+convention. [RFC 3954 §8](https://www.rfc-editor.org/rfc/rfc3954.html#section-8)
+defines these as `OUT_BYTES` and `OUT_PKTS` without specifying the conntrack
+reply direction. Some decoders, including TShark 4.6.4, display them as
+post-processing counters. Confirm the collector's interpretation before
+using them for directional accounting. In the
+[IPFIX registry](https://www.iana.org/assignments/ipfix/ipfix.xhtml), IDs 23
+and 24 refer to post-processing counts on the forward path.
 
 Counters come from the conntrack accounting counters, so they are zero on CREATE
 events and hold the flow's totals on DELETE.
@@ -299,12 +303,10 @@ DELETE record.
 collector address in `COLLECTOR=` is reachable over UDP, and the periodic log line
 for send failures and netlink drops.
 
-**My collector shows the forward counters but not the reply ones.** Under IPFIX
-the reply direction is an RFC 5103 reverse Information Element with PEN 29305, and
-collectors that ignore enterprise-specific field specifiers drop it. Either use a
-collector that handles the `full` profile, or export NetFlow v9, where the reply
-direction is carried as plain `OUT_BYTES`/`OUT_PKTS`. See
-[Protocol and profiles](#protocol-and-profiles).
+**My collector shows the forward counters but not the reply ones.** Every
+IPFIX profile uses PEN 29305 for the reply counts. Check that your collector
+decodes reverse Information Elements. For NetFlow v9, confirm how it maps
+types 23 and 24. See [Record layout](#record-layout).
 
 **The post-NAT destination is identical to the destination — can I drop it?** On
 a box that only does source NAT, yes: that is what `--profile nat-source` is for.

@@ -53,12 +53,9 @@ IPFIX_ELEMENTS = {
     (REVERSE_PEN, 2): "reversePacketDeltaCount",
 }
 
-# NetFlow v9 has no enterprise mechanism, so the reverse counters arrive as the
-# dedicated OUT_BYTES / OUT_PKTS types instead. It has no absolute-time element
-# at all, so the flow times arrive as FIRST/LAST_SWITCHED, which count
-# milliseconds from the header's sysUpTime rather than from the epoch — the
-# names are normalised onto the IPFIX ones, but the values are not comparable
-# across protocols. Everything else matches.
+# NatStream uses OUT_BYTES and OUT_PKTS for reply counts by convention.
+# FIRST/LAST_SWITCHED use exporter uptime, while IPFIX uses epoch time.
+# Only the logical names are shared between the two clocks.
 NETFLOW9_ELEMENTS = {
     21: "flowEndMilliseconds",
     22: "flowStartMilliseconds",

@@ -274,14 +274,9 @@ impl Protocol {
 
 /// The `NetFlow` v9 field type for a source.
 ///
-/// v9 has no enterprise mechanism, so the RFC 5103 reverse counters that IPFIX
-/// carries as IE 1/2 + PEN 29305 map onto the dedicated `OUT_BYTES/OUT_PKTS`
-/// types instead.
-///
-/// Take care here: 23/24 are *correct* under v9 and *wrong* under IPFIX, where
-/// the same numbers mean postOctetDeltaCount/postPacketDeltaCount — the forward
-/// direction as modified by a middlebox, not the reverse direction. Same
-/// numbers, opposite meaning; do not "unify" these.
+/// The exporter maps reply counts to v9 OUT fields by convention. RFC 3954
+/// leaves the direction of these fields unspecified. For IPFIX, IDs 23 and
+/// 24 have post-processing semantics. Use RFC 5103 reverse IEs there.
 const fn netflow9_type(source: FieldSource, ipfix_id: u16) -> u16 {
     match source {
         FieldSource::ReplyBytes => V9_OUT_BYTES,
@@ -610,8 +605,7 @@ mod tests {
         }
     }
 
-    /// v9 has no enterprise mechanism, so the reverse counters
-    /// become the dedicated `OUT_BYTES/OUT_PKTS` types.
+    /// Preserve the v9 reply-counter convention for existing collectors.
     #[test]
     #[rustfmt::skip] // the expected IDs read as one sequence, not one per line
     fn the_netflow9_full_profile_swaps_the_reverse_elements_for_out_counters() {
