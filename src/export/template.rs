@@ -487,12 +487,15 @@ impl Template {
     /// Records that fit in a message that also carries the template — the
     /// worst case, and so the figure worth reporting.
     pub fn max_records_per_message(&self) -> usize {
-        let budget = MAX_MSG_SIZE - self.protocol.header_len() - self.set_size();
-        let mut records = 0;
-        while self.data_set_size(records + 1) <= budget {
-            records += 1;
-        }
-        records
+        self.max_records_for_limit(MAX_MSG_SIZE)
+    }
+
+    /// Capacity alongside the template for a path-specific UDP payload budget.
+    pub fn max_records_for_limit(&self, limit: usize) -> usize {
+        let alignment = self.protocol.set_alignment();
+        let aligned = limit.min(MAX_MSG_SIZE) / alignment * alignment;
+        let overhead = self.protocol.header_len() + self.set_size() + SET_HEADER_LEN;
+        aligned.saturating_sub(overhead) / self.record_size
     }
 }
 

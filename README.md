@@ -333,8 +333,13 @@ the kernel copies every conntrack event once per instance.
 - Partial data messages have a 100 ms flush deadline from their first record.
   Unrelated conntrack traffic cannot extend it or defer template refresh.
 - Uses only a small set of dependencies and manual encoding/parsing for hot-path efficiency.
-- Messages are capped to an MTU-safe size of 1472 bytes. NetFlow v9 FlowSets are
-  padded to a 4-byte boundary as RFC 3954 asks.
+- Each message fits the smallest UDP payload budget reported by Linux across
+  all collector paths, up to 1472 bytes. A 1500-byte path allows 1472 bytes
+  over IPv4 or 1452 over IPv6. An unknown path MTU uses a 512-byte total
+  packet budget ([RFC 7011 §10.3.3](https://www.rfc-editor.org/rfc/rfc7011.html#section-10.3.3)).
+  The exporter rechecks paths every 10 seconds and on a message-size error.
+  If a path shrinks, the affected datagram can be lost. NetFlow v9 FlowSets
+  include their 4-byte alignment padding in this budget.
 - One process speaks one protocol, profile and counter width, to as many
   collectors as `--collector` names. Exporting in two different protocols means
   two instances, and each is a separate netlink multicast subscriber, so the

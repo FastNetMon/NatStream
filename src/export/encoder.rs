@@ -35,6 +35,7 @@ fn message_len(value: usize) -> u16 {
 /// written by the shared record encoder.
 pub struct Encoder {
     buf: [u8; MAX_MSG_SIZE],
+    message_limit: usize,
     offset: usize,
     record_count: u32,
     data_set_offset: usize,
@@ -65,6 +66,7 @@ impl Encoder {
     pub fn new(observation_domain_id: u32, template: Template) -> Self {
         Encoder {
             buf: [0u8; MAX_MSG_SIZE],
+            message_limit: MAX_MSG_SIZE,
             offset: 0,
             record_count: 0,
             data_set_offset: 0,
@@ -76,6 +78,25 @@ impl Encoder {
             saturated_counters: 0,
             started: Instant::now(),
         }
+    }
+
+    /// Limit subsequent record additions to the connected paths' UDP budget.
+    /// A change leaves already buffered records intact.
+    ///
+    /// # Errors
+    ///
+    /// If the limit cannot hold the template and one complete record.
+    pub fn set_message_limit(&mut self, limit: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.template.max_records_for_limit(limit) > 0,
+            "a template and one record cannot fit in a {limit}-byte UDP payload"
+        );
+        self.message_limit = limit.min(MAX_MSG_SIZE);
+        Ok(())
+    }
+
+    pub fn message_limit(&self) -> usize {
+        self.message_limit
     }
 
     /// A message can collect events across many receives. A missing timestamp
@@ -122,13 +143,12 @@ impl Encoder {
     pub fn add_record(&mut self, event: &ConntrackEvent) -> bool {
         // The data set header has to fit too if this is the first record, as
         // does any padding finalize will append to the set.
-        let padding_reserve = self.protocol().set_alignment() - 1;
         let needed = if self.data_set_open {
             self.template.record_size
         } else {
             SET_HEADER_LEN + self.template.record_size
         };
-        if self.offset + needed + padding_reserve > MAX_MSG_SIZE {
+        if align_up(self.offset + needed, self.protocol().set_alignment()) > self.message_limit {
             return false;
         }
 
@@ -479,6 +499,35 @@ mod tests {
         let (msg, count) = enc.finalize();
         assert_eq!(count, accepted);
         (accepted, msg.len())
+    }
+
+    #[test]
+    fn path_limits_include_padding_and_allow_exact_fits() {
+        for protocol in [Protocol::Ipfix, Protocol::Netflow9] {
+            for profile in [Profile::Full, Profile::NatSource, Profile::FlowOnly] {
+                for width in [CounterWidth::Four, CounterWidth::Eight] {
+                    let t = Template::resolve(protocol, profile, width, 256).unwrap();
+                    let mut enc = Encoder::new(0, t.clone());
+                    let overhead = protocol.header_len() + t.set_size();
+                    let minimum = overhead + t.data_set_size(1);
+                    assert!(enc.set_message_limit(minimum - 1).is_err());
+                    assert_eq!(enc.message_limit(), MAX_MSG_SIZE);
+                    for limit in [minimum, 464, 484, 1232, 1451, 1452, usize::MAX] {
+                        enc.set_message_limit(limit).unwrap();
+                        enc.begin_message(true);
+                        let capacity = t.max_records_for_limit(limit);
+                        for _ in 0..capacity {
+                            assert!(enc.add_record(&event()));
+                        }
+                        assert!(!enc.add_record(&event()));
+                        let (msg, _) = enc.finalize();
+                        assert_eq!(msg.len(), overhead + t.data_set_size(capacity));
+                        assert!(msg.len() <= limit.min(MAX_MSG_SIZE));
+                        assert!(overhead + t.data_set_size(capacity + 1) > limit.min(MAX_MSG_SIZE));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -54,7 +54,7 @@ pub const ENTERPRISE_NUMBER_LEN: usize = 4;
 /// Enterprise bit in a field specifier's Information Element ID
 pub const ENTERPRISE_BIT: u16 = 0x8000;
 
-/// Max message size (MTU-safe for UDP)
+/// Encoder capacity. The path MTU and transport headers can lower this limit.
 pub const MAX_MSG_SIZE: usize = 1472;
 
 /// Template IDs below this are reserved for set/FlowSet identifiers

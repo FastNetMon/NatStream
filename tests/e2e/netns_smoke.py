@@ -25,11 +25,16 @@ from flowdecode import Collector, describe  # noqa: E402
 from natflow import (  # noqa: E402
     COLLECTOR_HOST,
     COLLECTOR_PORT,
+    REAL_IP,
+    REAL_PORT,
     TEMPLATE_INTERVAL,
+    VIRTUAL_IP,
+    VIRTUAL_PORT,
     Failure,
     check,
     collect_the_session,
     exchange_packets,
+    run,
     setup_nat,
     verify_export,
 )
@@ -112,6 +117,29 @@ class Exporter:
             self._reader.join(timeout=2)
 
 
+def verify_path_mtu(collector, mirror, mtu):
+    """Send a burst large enough to exceed one IPv6 datagram."""
+    check(collector.collect_until(lambda c: bool(c.templates), 5),
+          "the startup template never arrived")
+    with contextlib.ExitStack() as stack:
+        def udp_socket():
+            return stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+
+        udp_socket().bind((REAL_IP, REAL_PORT))
+        for _ in range(40):
+            udp_socket().sendto(b"x", (VIRTUAL_IP, VIRTUAL_PORT))
+        for destination in (collector, mirror):
+            check(destination.collect_until(lambda c: len(c.records) >= 40, 5),
+                  f"missing records at {destination.address}")
+    packets = [m.raw for m in collector.messages if m.records]
+    check(packets == [m.raw for m in mirror.messages if m.records],
+          "IPv4 and IPv6 collectors received different data")
+    check(all(len(p) + 48 <= mtu for p in packets),
+          f"UDP payload exceeded the IPv6 path budget of {mtu - 48} bytes")
+    print(f"ok: IPv4 and IPv6 at MTU {mtu}, data sizes "
+          f"{[len(p) for p in packets]}", flush=True)
+
+
 def verify_busy_timers(collector):
     """Keep netlink readable without filling the partial NAT message."""
     check(collector.collect_until(lambda c: bool(c.templates), 5),
@@ -165,6 +193,8 @@ def main():
     parser.add_argument("--counter-width", default="8", choices=["4", "8"])
     parser.add_argument("--timeout", type=float, default=30,
                         help="seconds to wait for the expected records")
+    parser.add_argument("--mtu", type=int, choices=[1280, 1500],
+                        help="check the shared UDP payload budget for IPv4 and IPv6")
     parser.add_argument("--busy", action="store_true",
                         help="exercise export timers under non-NAT traffic")
     parser.add_argument("--template-packets", type=int, choices=[1, 2],
@@ -190,7 +220,11 @@ def main():
         target = f"{COLLECTOR_HOST}:{COLLECTOR_PORT}"
 
         mirror = None
-        if args.fanout:
+        if args.mtu:
+            run("ip", "link", "set", "dev", "lo", "mtu", str(args.mtu))
+            mirror = stack.enter_context(Collector("::1", MIRROR_PORT))
+            target += f",{mirror.address}"
+        elif args.fanout:
             mirror = stack.enter_context(Collector(COLLECTOR_HOST, MIRROR_PORT))
             target += f",{COLLECTOR_HOST}:{MIRROR_PORT}"
 
@@ -204,6 +238,9 @@ def main():
         check(any("Exporting" in line and "record=" in line for line in exporter.log),
               "the effective configuration was not logged:\n" + exporter.log_text)
 
+        if args.mtu:
+            verify_path_mtu(collector, mirror, args.mtu)
+            return 0
         if args.busy:
             verify_busy_timers(collector)
             return 0

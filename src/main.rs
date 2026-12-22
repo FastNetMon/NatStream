@@ -3,6 +3,7 @@ use std::fs;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::num::NonZeroU32;
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -159,17 +160,6 @@ fn run_worker(args: &Args, template: Template) -> Result<()> {
         "Starting natstream worker, collectors={}",
         join_addresses(&args.collector)
     );
-    info!(
-        "Exporting {:?}, profile={:?}, counters={}B, record={}B, template id={}, \
-         up to {} records per message",
-        template.protocol,
-        template.profile,
-        template.counter_width.bytes(),
-        template.record_size,
-        template.template_id,
-        template.max_records_per_message(),
-    );
-
     apply_conntrack_sysctl_settings(args)?;
 
     // Consume shutdown signals through a descriptor so they are observed by the
@@ -180,11 +170,26 @@ fn run_worker(args: &Args, template: Template) -> Result<()> {
     // One socket per collector; every message goes to all of them.
     let collectors = open_collectors(&args.collector, args.send_buf)?;
 
+    let limit = message_limit(&collectors);
+    info!(
+        "Exporting {:?}, profile={:?}, counters={}B, record={}B, template id={}, \
+         UDP payload limit={limit}B, {} records alongside the template",
+        template.protocol,
+        template.profile,
+        template.counter_width.bytes(),
+        template.record_size,
+        template.template_id,
+        template.max_records_for_limit(limit),
+    );
+
+    let mut encoder = Encoder::new(args.domain_id, template);
+    encoder.set_message_limit(limit)?;
+
     // Create netlink socket
     let nl_socket = NetlinkSocket::open(args.recv_buf).context("Failed to open netlink socket")?;
 
     let mut exporter = Exporter::new(
-        Encoder::new(args.domain_id, template),
+        encoder,
         collectors,
         Duration::from_secs(u64::from(args.template_interval)),
         args.template_packets,
@@ -212,6 +217,7 @@ fn run_worker(args: &Args, template: Template) -> Result<()> {
         exporter.send_due(now);
 
         if now.duration_since(last_stats_time) >= stats_interval {
+            exporter.refresh_path_mtu();
             let collectors = &mut exporter.collectors;
             // The kernel drop counter is a u32 that wraps, and reads as 0 if
             // SO_MEMINFO is unavailable, so it is not monotonic in practice.
@@ -367,6 +373,35 @@ impl Collector {
         socket
             .connect(addr)
             .with_context(|| format!("Failed to connect UDP socket to collector {addr}"))?;
+        // A path can shrink between MTU checks. Let Linux report EMSGSIZE
+        // so the next batch can adapt without fragmenting the current one.
+        let (level, option, mode) = if addr.is_ipv6() {
+            (
+                libc::IPPROTO_IPV6,
+                libc::IPV6_MTU_DISCOVER,
+                libc::IPV6_PMTUDISC_DO,
+            )
+        } else {
+            (
+                libc::IPPROTO_IP,
+                libc::IP_MTU_DISCOVER,
+                libc::IP_PMTUDISC_DO,
+            )
+        };
+        // SAFETY: the option takes an int and the socket stays open throughout.
+        if unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                level,
+                option,
+                (&raw const mode).cast(),
+                socklen::<libc::c_int>(),
+            )
+        } < 0
+        {
+            return Err(io::Error::last_os_error())
+                .with_context(|| format!("Failed to enable path MTU discovery for {addr}"));
+        }
         set_send_buf(&socket, send_buf);
         Ok(Self {
             addr,
@@ -375,6 +410,48 @@ impl Collector {
             prev_send_errors: 0,
         })
     }
+
+    fn path_mtu(&self) -> Option<usize> {
+        let (level, option) = if self.addr.is_ipv6() {
+            (libc::IPPROTO_IPV6, libc::IPV6_MTU)
+        } else {
+            (libc::IPPROTO_IP, libc::IP_MTU)
+        };
+        let mut mtu: libc::c_int = 0;
+        let mut len = socklen::<libc::c_int>();
+        // SAFETY: both connected-socket options write an int into mtu.
+        let ret = unsafe {
+            libc::getsockopt(
+                self.socket.as_raw_fd(),
+                level,
+                option,
+                (&raw mut mtu).cast(),
+                &raw mut len,
+            )
+        };
+        if ret == 0 && len == socklen::<libc::c_int>() && mtu > 0 {
+            usize::try_from(mtu).ok()
+        } else {
+            None
+        }
+    }
+}
+
+fn payload_limit(addr: SocketAddr, mtu: Option<usize>) -> usize {
+    // RFC 7011 section 10.3.3 gives 512 bytes for the entire packet when
+    // the PMTU is unknown. Reserve the IP header and the 8-byte UDP header.
+    let headers = if addr.is_ipv6() { 40 + 8 } else { 20 + 8 };
+    mtu.unwrap_or(512)
+        .saturating_sub(headers)
+        .min(export::elements::MAX_MSG_SIZE)
+}
+
+fn message_limit(collectors: &[Collector]) -> usize {
+    collectors
+        .iter()
+        .map(|c| payload_limit(c.addr, c.path_mtu()))
+        .min()
+        .unwrap_or(export::elements::MAX_MSG_SIZE)
 }
 
 /// The socket must be of the collector's own family: an IPv4 socket cannot
@@ -472,6 +549,16 @@ impl Exporter {
             .map_or(self.next_template, |flush| flush.min(self.next_template))
     }
 
+    fn refresh_path_mtu(&mut self) {
+        let limit = message_limit(&self.collectors);
+        if limit != self.encoder.message_limit() {
+            match self.encoder.set_message_limit(limit) {
+                Ok(()) => info!("Adjusted UDP payload limit to {limit} bytes"),
+                Err(e) => warn!("Cannot adjust to path MTU: {e}"),
+            }
+        }
+    }
+
     fn begin_data(&mut self) {
         // RFC 3954 section 7 counts export packets, including a packet that
         // carries both the refreshed template and its data.
@@ -520,6 +607,7 @@ impl Exporter {
             self.packets_since_template = self.packets_since_template.saturating_add(1);
         }
         // The message is encoded once; only the send() repeats per collector.
+        let mut mtu_changed = false;
         let (data, count) = self.encoder.finalize();
         for collector in &mut self.collectors {
             match collector.socket.send(data) {
@@ -528,12 +616,16 @@ impl Exporter {
                     collector.addr
                 ),
                 Err(e) => {
+                    mtu_changed |= e.raw_os_error() == Some(libc::EMSGSIZE);
                     collector.send_errors += 1;
                     warn!("sendto() to {} failed: {e}", collector.addr);
                 }
             }
         }
         self.flush_deadline = None;
+        if mtu_changed {
+            self.refresh_path_mtu();
+        }
     }
 }
 
@@ -788,7 +880,6 @@ fn dup2_checked(fd: libc::c_int, target_fd: libc::c_int) -> Result<()> {
 }
 
 fn set_send_buf(socket: &UdpSocket, size: usize) {
-    use std::os::unix::io::AsRawFd;
     let fd = socket.as_raw_fd();
     let buf_size = buffer_size(size);
 
@@ -1128,6 +1219,22 @@ mod tests {
         let mixed = parse(&["-c", "[2001:db8::1]:4739,198.51.100.7:2055"]);
         assert_eq!(mixed.collector.len(), 2);
         assert!(mixed.collector[0].is_ipv6());
+    }
+
+    #[test]
+    fn udp_payload_limits_include_both_transport_and_network_headers() {
+        let v4 = "127.0.0.1:4739".parse().unwrap();
+        let v6 = "[::1]:4739".parse().unwrap();
+        assert_eq!(payload_limit(v4, Some(1500)), 1472);
+        assert_eq!(payload_limit(v6, Some(1500)), 1452);
+        assert_eq!(payload_limit(v6, Some(1280)), 1232);
+        assert_eq!(payload_limit(v4, None), 484);
+        assert_eq!(payload_limit(v6, None), 464);
+        assert_eq!(
+            payload_limit(v4, Some(9000)),
+            export::elements::MAX_MSG_SIZE
+        );
+        assert_eq!(payload_limit(v4, Some(20)), 0);
     }
 
     /// A collector reached over IPv6 needs an IPv6 socket; connecting an

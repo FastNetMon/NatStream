@@ -286,7 +286,8 @@ class Collector:
     SK_MEMINFO_DROPS = 8
 
     def __init__(self, host="127.0.0.1", port=4739, receive_buffer=None):
-        self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        family = socket.AF_INET6 if ":" in host else socket.AF_INET
+        self.socket = socket.socket(family, socket.SOCK_DGRAM)
         self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         if receive_buffer is not None:
             # Under load this collector is the slow end, and a datagram it
@@ -319,8 +320,8 @@ class Collector:
 
     @property
     def address(self):
-        host, port = self.socket.getsockname()
-        return f"{host}:{port}"
+        host, port = self.socket.getsockname()[:2]
+        return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
 
     @property
     def records(self):
