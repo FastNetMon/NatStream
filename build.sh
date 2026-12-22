@@ -125,7 +125,15 @@ main() {
 
     echo
     echo "packages in dist/:"
-    ls -1 dist/*.deb 2>/dev/null | sed 's/^/  /' || echo "  (none)"
+    local package found=0
+    for package in dist/*.deb; do
+        [[ -f "$package" ]] || continue
+        printf '  %s\n' "$package"
+        found=1
+    done
+    if (( ! found )); then
+        echo "  (none)"
+    fi
 }
 
 main "$@"
