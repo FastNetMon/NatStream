@@ -201,9 +201,9 @@ jobs:
 
           | Distribution | Package |
           |---|---|
-          | Debian 13 (trixie) | `natstream_*~deb13_amd64.deb` |
-          | Ubuntu 24.04 LTS | `natstream_*~ubuntu24.04_amd64.deb` |
-          | Ubuntu 26.04 LTS | `natstream_*~ubuntu26.04_amd64.deb` |
+          | Debian 13 (trixie) | `natstream_*.deb13_amd64.deb` |
+          | Ubuntu 24.04 LTS | `natstream_*.ubuntu24.04_amd64.deb` |
+          | Ubuntu 26.04 LTS | `natstream_*.ubuntu26.04_amd64.deb` |
 
           Each is built inside a container based on its own distribution, so it
           links that distribution's glibc. `SHA256SUMS` covers all of them.

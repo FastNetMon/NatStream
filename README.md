@@ -35,11 +35,15 @@ Installing does **not** enable or start the service, because it has no useful
 default collector and would only produce a restart loop. Configure it first:
 
 ```bash
-sudo dpkg -i natstream_0.1.0-1~deb13_amd64.deb
+sudo dpkg -i natstream_0.2.0-1.deb13_amd64.deb
 sudoedit /etc/default/natstream        # set COLLECTOR=ip:port
 sudo systemctl enable --now natstream.service
 journalctl -u natstream -f
 ```
+
+The example uses the GitHub release filename. Local builds keep the tilde
+before the distribution tag, as in `natstream_0.2.0-1~deb13_amd64.deb`.
+Both use the same version inside the package.
 
 `/etc/default/natstream` holds the collector endpoint and any extra
 flags:
